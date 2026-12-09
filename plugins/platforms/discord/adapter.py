@@ -3430,6 +3430,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             "music_duck_gain": 0.15, # music loudness while Hermes speech/TTS plays over it
             "music_announce_enabled": True,  # speak "Now playing ..." on each track change
             "music_display_enabled": True,   # presence + voice-channel status follow the current track
+            "music_cache_enabled": False,    # download cache for instant replays (opt-in; off by default)
         }
         try:
             from hermes_cli.config import read_raw_config
@@ -3592,22 +3593,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             import random
             phrases = self._voice_fx_cfg.get("ack_phrases") or _default_voice_ack_phrases()
             phrase = random.choice(phrases)
-        import uuid as _uuid
-        audio_path = os.path.join(
-            tempfile.gettempdir(), "hermes_voice", f"ack_{_uuid.uuid4().hex[:12]}.mp3",
-        )
-        os.makedirs(os.path.dirname(audio_path), exist_ok=True)
         try:
-            from tools.tts_tool import text_to_speech_tool
-            result_json = await asyncio.to_thread(
-                text_to_speech_tool, text=phrase, output_path=audio_path
-            )
-            result = json.loads(result_json)
-            actual = result.get("file_path", audio_path)
-            if not result.get("success") or not os.path.isfile(actual):
-                return False
-            decode_to_pcm = _voice_mixer_module().decode_to_pcm
-            pcm = await asyncio.to_thread(decode_to_pcm, actual)
+            pcm = await asyncio.to_thread(self._synth_speech_pcm, phrase, "ack")
             if not pcm:
                 return False
             mixer.play_speech(
@@ -3619,13 +3606,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         except Exception as e:
             logger.debug("play_ack_in_voice failed: %s", e)
             return False
-        finally:
-            for p in {audio_path, locals().get("actual")}:
-                if p and os.path.isfile(p):
-                    try:
-                        os.unlink(p)
-                    except OSError:
-                        pass
 
     def voice_mixer_active(self, guild_id: int) -> bool:
         """True when a continuous mixer is installed for this guild."""
@@ -3673,7 +3653,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             music_player = (getattr(self, "_music_players", {}) or {}).pop(guild_id, None)
             if music_player is not None:
                 try:
-                    await music_player.close()
+                    # Gateway teardown preserves the persisted queue; an
+                    # explicit voice leave ends the session (clears it).
+                    await music_player.close(
+                        teardown=bool(getattr(self, "_disconnecting", False)))
                 except Exception:  # health: allow BLE001 -- voice disconnect must proceed even if music cleanup fails
                     logger.debug("music player close failed (guild=%d)", guild_id)
             receiver = self._voice_receivers.pop(guild_id, None)
@@ -4161,9 +4144,17 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return False
         if not pcm:
             return False
-        # Re-check: a reply may have started speaking while TTS synthesised.
+        # Re-check: a reply may have started speaking while TTS synthesised,
+        # and the track may have been skipped/stopped meanwhile — never speak
+        # a stale title over a different (or no) track.
         if getattr(mixer, "speech_active", False):
             return False
+        if url:
+            player = (getattr(self, "_music_players", {}) or {}).get(guild_id)
+            if player is not None and hasattr(player, "current"):
+                current = player.current
+                if current is None or str(getattr(current, "url", "") or "") != url:
+                    return False
         mixer.play_speech(
             self._lead_silence_bytes() + pcm,
             gain=float(cfg.get("speech_gain", 1.0)),
@@ -4174,12 +4165,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return True
 
     @staticmethod
-    def _synth_speech_pcm(text: str) -> Optional[bytes]:
+    def _synth_speech_pcm(text: str, prefix: str = "announce") -> Optional[bytes]:
         """TTS ``text`` to a temp file and decode it to mixer PCM (sync;
         runs in a worker thread). None on any failure. Temp files removed."""
         import uuid as _uuid
         audio_path = os.path.join(
-            tempfile.gettempdir(), "hermes_voice", f"announce_{_uuid.uuid4().hex[:12]}.mp3",
+            tempfile.gettempdir(), "hermes_voice", f"{prefix}_{_uuid.uuid4().hex[:12]}.mp3",
         )
         os.makedirs(os.path.dirname(audio_path), exist_ok=True)
         actual = audio_path
@@ -4305,8 +4296,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     def _on_music_state_change(self, guild_id: int, event: str = "", track=None,
                                error_code: Optional[str] = None) -> None:
-        """MusicPlayer hook: schedule a panel refresh (and a skipped-track
-        notice in the bound text channel) without blocking playback."""
+        """MusicPlayer hook: schedule a panel refresh without blocking
+        playback. Refreshes coalesce (cancel-replace per guild — only the
+        latest render matters), but announcements and skipped-track notices
+        run as independent tasks: a lyric/tick refresh landing right behind
+        them must never cancel a spoken announcement or lose a notice."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -4319,6 +4313,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             previous.cancel()
         tasks[guild_id] = loop.create_task(
             self._music_state_changed(guild_id, event, track, error_code))
+        side_effect = None
+        if event == "track_started" and track:
+            side_effect = self._announce_music_track_event(guild_id, track)
+        elif event == "track_skipped" and track:
+            side_effect = self._send_music_skipped_notice(guild_id, track)
+        if side_effect is not None:
+            task = loop.create_task(side_effect)
+            pending = getattr(self, "_music_side_effect_tasks", None)
+            if pending is None:
+                pending = self._music_side_effect_tasks = set()
+            pending.add(task)
+            task.add_done_callback(pending.discard)
 
     async def _music_state_changed(self, guild_id: int, event: str, track, error_code) -> None:
         # Re-attach a persisted panel after a restart (fetch by id) so
@@ -4342,14 +4348,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             await self._update_music_now_playing_display(guild_id)
         except Exception:  # health: allow BLE001 -- now-playing display is cosmetic
             logger.debug("[Discord] music now-playing display update failed", exc_info=True)
-        if event == "track_started" and track:
-            try:
-                await self._announce_music_track(guild_id, track)
-            except Exception:  # health: allow BLE001 -- announcement is cosmetic; playback continues
-                logger.debug("[Discord] music announce failed", exc_info=True)
-            return
-        if event != "track_skipped" or not track:
-            return
+
+    async def _announce_music_track_event(self, guild_id: int, track) -> None:
+        try:
+            await self._announce_music_track(guild_id, track)
+        except Exception:  # health: allow BLE001 -- announcement is cosmetic; playback continues
+            logger.debug("[Discord] music announce failed", exc_info=True)
+
+    async def _send_music_skipped_notice(self, guild_id: int, track) -> None:
         text_ch_id = (getattr(self, "_voice_text_channels", {}) or {}).get(guild_id)
         if not text_ch_id or not getattr(self, "_client", None):
             return
@@ -4401,8 +4407,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(self._music_panels_store(), sort_keys=True),
-                            encoding="utf-8")
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._music_panels_store(), sort_keys=True),
+                           encoding="utf-8")
+            tmp.replace(path)
         except Exception:  # health: allow BLE001 -- panel persistence is cosmetic
             logger.debug("[Discord] music panels persist failed", exc_info=True)
 

@@ -26,6 +26,7 @@ if _DISCORD_DIR not in sys.path:
 
 import music_lyrics as ml
 import music_player as mp
+import music_sources as ms
 from tests.waiting import async_wait_until, wait_until
 
 # voice_mixer + numpy ship in optional extras (test env may omit them, like
@@ -80,7 +81,7 @@ class TestNormalizeYouTubeUrl:
          "https://www.youtube.com/playlist?list=PLabc123", True),
     ])
     def test_valid_links_normalize(self, raw, expected, is_playlist):
-        assert mp.normalize_youtube_url(raw) == (expected, is_playlist)
+        assert ms.normalize_youtube_url(raw) == (expected, is_playlist)
 
     @pytest.mark.parametrize("raw,code", [
         ("https://vimeo.com/12345", "unsupported_url"),
@@ -92,7 +93,7 @@ class TestNormalizeYouTubeUrl:
     ])
     def test_invalid_links_rejected(self, raw, code):
         with pytest.raises(mp.MusicPlaybackError) as exc:
-            mp.normalize_youtube_url(raw)
+            ms.normalize_youtube_url(raw)
         assert exc.value.code == code
 
 
@@ -116,7 +117,7 @@ class TestNormalizeMediaUrl:
          "http://192.168.1.20/music/song.flac", False),
     ])
     def test_supported_sources_normalize(self, raw, expected, is_playlist):
-        assert mp.normalize_media_url(raw) == (expected, is_playlist)
+        assert ms.normalize_media_url(raw) == (expected, is_playlist)
 
     @pytest.mark.parametrize("raw,code", [
         ("http://127.0.0.1/song.mp3", "unsupported_url"),
@@ -127,8 +128,44 @@ class TestNormalizeMediaUrl:
     ])
     def test_unsupported_or_blocked_rejected(self, raw, code):
         with pytest.raises(mp.MusicPlaybackError) as exc:
-            mp.normalize_media_url(raw)
+            ms.normalize_media_url(raw)
         assert exc.value.code == code
+
+    @pytest.mark.parametrize("raw", [
+        # inet_aton spellings of 127.0.0.1 / 169.254.169.254 (decimal, hex,
+        # octal, short forms) — ffmpeg/curl accept all of these.
+        "http://2130706433/song.mp3",
+        "http://0x7f000001/song.mp3",
+        "http://0177.0.0.1/song.mp3",
+        "http://127.1/song.mp3",
+        "http://2852039166/song.mp3",
+        "http://0xa9fea9fe/song.mp3",
+        "http://[::1]/song.mp3",
+        "http://[::ffff:127.0.0.1]/song.mp3",
+        # Wildcard-DNS loopback services / embedded-IP hostnames.
+        "https://127.0.0.1.nip.io/song.mp3",
+        "https://127-0-0-1.sslip.io/song.mp3",
+        "https://lvh.me/song.mp3",
+        "https://sub.localhost/song.mp3",
+    ])
+    def test_blocked_host_alternate_forms_rejected(self, raw):
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            ms.normalize_media_url(raw)
+        assert exc.value.code == "unsupported_url"
+
+    def test_direct_media_dns_loopback_rejected(self, monkeypatch):
+        monkeypatch.setattr(ms.socket, "getaddrinfo", lambda *a, **k: [
+            (ms.socket.AF_INET, ms.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))])
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            ms.normalize_media_url("https://sneaky.example.com/song.mp3")
+        assert exc.value.code == "unsupported_url"
+
+    def test_direct_media_dns_rfc1918_allowed(self, monkeypatch):
+        # LAN hosts stay allowed by design (self-hosted home-network files).
+        monkeypatch.setattr(ms.socket, "getaddrinfo", lambda *a, **k: [
+            (ms.socket.AF_INET, ms.socket.SOCK_STREAM, 6, "", ("192.168.1.20", 0))])
+        assert ms.normalize_media_url("https://nas.example.com/song.mp3") == (
+            "https://nas.example.com/song.mp3", False)
 
 
 class TestSpotifyAndLyricsHelpers:
@@ -608,6 +645,22 @@ class TestMusicPlayer:
         # stop() persisted the cleared state.
         fresh = mp.MusicPlayer(adapter, 111, state_path=state)
         assert fresh.snapshot()["queue"] == [] and fresh.snapshot()["current"] is None
+
+    @pytest.mark.asyncio
+    async def test_teardown_close_preserves_queue_for_restart(self, fake_player_env, tmp_path):
+        _player, adapter = fake_player_env
+        state = tmp_path / "music" / "111.json"
+        player = mp.MusicPlayer(adapter, 111, state_path=state)
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await player.enqueue("https://www.youtube.com/watch?v=bbb")
+        await player.enqueue("https://www.youtube.com/watch?v=ccc")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        await player.close(teardown=True)
+        restored = mp.MusicPlayer(adapter, 111, state_path=state)
+        snap = restored.snapshot()
+        assert snap["current"] is None
+        assert [t["title"] for t in snap["queue"]] == ["Song aaa", "Song bbb", "Song ccc"]
 
     @pytest.mark.asyncio
     async def test_unloadable_track_is_skipped_and_recorded(self, fake_player_env, monkeypatch):
@@ -1437,6 +1490,20 @@ def _panel_child(view, custom_id):
     return next(c for c in view.children if c.custom_id == custom_id)
 
 
+def _reply_text(interaction):
+    """Text of a panel reply: deferred actions answer via followup, immediate
+    ones via the initial response."""
+    if interaction.followup.send.await_count:
+        return interaction.followup.send.await_args.args[0]
+    return interaction.response.send_message.await_args.args[0]
+
+
+def _reply_kwargs(interaction):
+    if interaction.followup.send.await_count:
+        return interaction.followup.send.await_args.kwargs
+    return interaction.response.send_message.await_args.kwargs
+
+
 class TestMusicPanel:
     @pytest.mark.asyncio
     async def test_skip_button_runs_action_and_refreshes(self, panel_mod):
@@ -1445,7 +1512,10 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await _panel_child(view, "music_panel:skip").callback(interaction)
         adapter.music_skip.assert_awaited_once_with(111)
-        assert "Song A" in interaction.response.send_message.await_args.args[0]
+        # Slow actions defer first (Discord's ~3s window), then reply via followup.
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+        interaction.followup.send.assert_awaited_once()
+        assert "Song A" in _reply_text(interaction)
         interaction.message.edit.assert_awaited()
 
     @pytest.mark.asyncio
@@ -1479,7 +1549,7 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await modal.on_submit(interaction)
         assert adapter.music_set_volume.call_args.args == (111, 0.5)
-        assert "50%" in interaction.response.send_message.await_args.args[0]
+        assert "50%" in _reply_text(interaction)
 
     @pytest.mark.asyncio
     async def test_sleep_button_opens_modal_and_sets_timer(self, panel_mod):
@@ -1496,7 +1566,7 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await modal.on_submit(interaction)
         assert adapter.music_sleep_minutes.call_args.args == (111, 30.0)
-        assert "30:00" in interaction.response.send_message.await_args.args[0]
+        assert "30:00" in _reply_text(interaction)
 
         modal = panel_mod.MusicSleepModal(adapter, view)
         modal.value_input._value = "track"
@@ -1512,22 +1582,22 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await _panel_child(more, "music_panel:autoplay").callback(interaction)
         adapter.music_autoplay.assert_called_once_with(111, None)
-        assert "Autoplay on" in interaction.response.send_message.await_args.args[0]
+        assert "Autoplay on" in _reply_text(interaction)
 
         interaction = _make_panel_interaction()
         await _panel_child(more, "music_panel:preset").callback(interaction)
         adapter.music_preset.assert_called_once_with(111, None)
-        assert "bass" in interaction.response.send_message.await_args.args[0]
+        assert "bass" in _reply_text(interaction)
 
         interaction = _make_panel_interaction()
         await _panel_child(view, "music_panel:lyrics").callback(interaction)
         adapter.music_set_lyrics_sync.assert_called_once_with(111, True)
         adapter.music_lyrics.assert_not_called()
-        assert "Synced lyrics on" in interaction.response.send_message.await_args.args[0]
+        assert "Synced lyrics on" in _reply_text(interaction)
 
         interaction = _make_panel_interaction()
         await _panel_child(more, "music_panel:stats").callback(interaction)
-        assert "3 track play" in interaction.response.send_message.await_args.args[0]
+        assert "3 track play" in _reply_text(interaction)
 
     @pytest.mark.asyncio
     async def test_url_modal_submit_plays_for_user(self, panel_mod):
@@ -1564,7 +1634,7 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await modal.on_submit(interaction)
         adapter.search_music.assert_awaited_once_with("jazz")
-        picker = interaction.response.send_message.await_args.kwargs["view"]
+        picker = _reply_kwargs(interaction)["view"]
         assert isinstance(picker, panel_mod.MusicSearchView)
         select = picker.children[0]
         assert [o.value for o in select.options] == [
@@ -1623,7 +1693,7 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await _panel_child(view, "music_panel:lyrics").callback(interaction)
         adapter.music_set_lyrics_sync.assert_called_once_with(111, False)
-        assert "Synced lyrics off" in interaction.response.send_message.await_args.args[0]
+        assert "Synced lyrics off" in _reply_text(interaction)
 
     @pytest.mark.asyncio
     async def test_dupes_button_toggles_block_duplicates(self, panel_mod):
@@ -1636,7 +1706,7 @@ class TestMusicPanel:
         await _panel_child(more, "music_panel:block_duplicates").callback(interaction)
         # Fake snapshot has block_duplicates on, so the click turns it off.
         adapter.music_set_block_duplicates.assert_called_once_with(111, False)
-        assert "Duplicate blocking off" in interaction.response.send_message.await_args.args[0]
+        assert "Duplicate blocking off" in _reply_text(interaction)
 
     def test_panel_embed_shows_synced_lyrics_window(self, panel_mod):
         adapter = _make_panel_adapter()
@@ -1786,14 +1856,14 @@ class TestMusicPanel:
         await _panel_child(view, "music_panel:pause").callback(interaction)
         adapter.music_pause.assert_called_once_with(111)
         adapter.music_resume.assert_not_called()
-        assert "Paused" in interaction.response.send_message.await_args.args[0]
+        assert "Paused" in _reply_text(interaction)
 
         original_status = adapter.music_status
         adapter.music_status = lambda gid: {**original_status(gid), "paused": True}
         interaction = _make_panel_interaction()
         await _panel_child(view, "music_panel:pause").callback(interaction)
         adapter.music_resume.assert_called_once_with(111)
-        assert "Resumed" in interaction.response.send_message.await_args.args[0]
+        assert "Resumed" in _reply_text(interaction)
 
     @pytest.mark.asyncio
     async def test_control_buttons(self, panel_mod):
@@ -1803,12 +1873,12 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await _panel_child(view, "music_panel:back").callback(interaction)
         adapter.music_back.assert_called_once_with(111)
-        assert "Song A" in interaction.response.send_message.await_args.args[0]
+        assert "Song A" in _reply_text(interaction)
 
         interaction = _make_panel_interaction()
         await _panel_child(view, "music_panel:seek_fwd10").callback(interaction)
         assert adapter.music_seek_by.call_args.args == (111, 10.0)
-        assert "1:15" in interaction.response.send_message.await_args.args[0]
+        assert "1:15" in _reply_text(interaction)
 
         interaction = _make_panel_interaction()
         await _panel_child(view, "music_panel:seek_back10").callback(interaction)
@@ -1832,17 +1902,17 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await _panel_child(more, "music_panel:loop").callback(interaction)
         adapter.music_loop.assert_called_once_with(111)
-        assert "Looping" in interaction.response.send_message.await_args.args[0]
+        assert "Looping" in _reply_text(interaction)
 
         interaction = _make_panel_interaction()
         await _panel_child(more, "music_panel:shuffle").callback(interaction)
         adapter.music_shuffle.assert_called_once_with(111)
-        assert "Shuffled 2" in interaction.response.send_message.await_args.args[0]
+        assert "Shuffled 2" in _reply_text(interaction)
 
         interaction = _make_panel_interaction()
         await _panel_child(more, "music_panel:clear").callback(interaction)
         adapter.music_clear.assert_called_once_with(111)
-        assert "Cleared 2" in interaction.response.send_message.await_args.args[0]
+        assert "Cleared 2" in _reply_text(interaction)
 
     @pytest.mark.asyncio
     async def test_refresh_guild_edits_remembered_panel(self, panel_mod):
@@ -1900,12 +1970,12 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await _panel_child(more, "music_panel:panel_delete").callback(interaction)
         adapter.delete_music_panel.assert_awaited_once_with(111)
-        assert "deleted" in interaction.response.send_message.await_args.args[0].lower()
+        assert "deleted" in _reply_text(interaction).lower()
 
         adapter.delete_music_panel.return_value = False
         interaction = _make_panel_interaction()
         await _panel_child(more, "music_panel:panel_delete").callback(interaction)
-        assert "no music panel" in interaction.response.send_message.await_args.args[0].lower()
+        assert "no music panel" in _reply_text(interaction).lower()
 
 
 class TestPlayMusicForUser:
@@ -2038,6 +2108,19 @@ class TestMusicAnnounce:
         # Loop replay of the same track is not re-announced.
         assert await adapter._announce_music_track(111, track) is False
         assert mixer.play_speech.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_announce_skips_stale_track_after_skip(self, monkeypatch, tmp_path):
+        self._fake_tts(monkeypatch, tmp_path)
+        mixer = MagicMock()
+        adapter = self._make_announce_adapter(mixer)
+        # Track was skipped during TTS synthesis: current moved on.
+        adapter._music_players = {111: SimpleNamespace(
+            current=SimpleNamespace(url="https://www.youtube.com/watch?v=other"))}
+        track = {"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
+                 "requested_by": None}
+        assert await adapter._announce_music_track(111, track) is False
+        mixer.play_speech.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_announce_skips_when_disabled_or_already_speaking(self, monkeypatch, tmp_path):

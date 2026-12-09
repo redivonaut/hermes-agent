@@ -329,6 +329,15 @@ class GatewayVoiceMixin:
         return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
     @staticmethod
+    def _music_safe_title(value) -> str:
+        """Track title safe for plain-text chat replies: titles are untrusted
+        metadata, so neutralize mass/user/role mention syntax."""
+        title = str(value or "?")
+        return (title.replace("@everyone", "@\u200beveryone")
+                .replace("@here", "@\u200bhere")
+                .replace("<@", "<@\u200b"))
+
+    @staticmethod
     def _music_requester_suffix(track: dict) -> str:
         name = (track.get("requested_by_name") or track.get("requester")
                 or track.get("requested_by"))
@@ -356,13 +365,13 @@ class GatewayVoiceMixin:
             lines = [t("gateway.music.idle")]
             if last_skipped:
                 lines.append(t("gateway.music.last_skipped",
-                               title=last_skipped.get("title") or "?"))
+                               title=self._music_safe_title(last_skipped.get("title"))))
             return "\n".join(lines)
         lines: list[str] = []
         if current:
             dur = self._format_track_duration(current.get("duration"))
             pos = self._format_track_duration(snapshot.get("position_seconds"))
-            line = t("gateway.music.now_playing", title=current.get("title") or "?")
+            line = t("gateway.music.now_playing", title=self._music_safe_title(current.get("title")))
             if dur and pos:
                 remaining = self._format_track_duration(
                     snapshot.get("remaining_seconds"))
@@ -396,7 +405,7 @@ class GatewayVoiceMixin:
                     lines.append(t("gateway.music.queue_eta", eta=eta_text))
         if last_skipped:
             lines.append(t("gateway.music.last_skipped",
-                           title=last_skipped.get("title") or "?"))
+                           title=self._music_safe_title(last_skipped.get("title"))))
         return "\n".join(lines)
 
     def _format_music_queue_lines(self, queue: list, *, queue_only: bool = False) -> list[str]:
@@ -405,7 +414,7 @@ class GatewayVoiceMixin:
         lines = []
         for i, track in enumerate(queue[:10], 1):
             dur = self._format_track_duration(track.get("duration"))
-            line = t("gateway.music.queue_line", position=i, title=track.get("title") or "?")
+            line = t("gateway.music.queue_line", position=i, title=self._music_safe_title(track.get("title")))
             if dur:
                 line += f" ({dur})"
             line += self._music_requester_suffix(track)
@@ -581,12 +590,12 @@ class GatewayVoiceMixin:
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
         if result.get("status") == "playing":
-            reply = t("gateway.music.playing", title=result.get("title") or "?")
+            reply = t("gateway.music.playing", title=self._music_safe_title(result.get("title")))
         elif play_next:
-            reply = t("gateway.music.play_next", title=result.get("title") or "?")
+            reply = t("gateway.music.play_next", title=self._music_safe_title(result.get("title")))
         else:
             reply = t("gateway.music.queued", position=result.get("position", "?"),
-                      title=result.get("title") or "?")
+                      title=self._music_safe_title(result.get("title")))
         added = int(result.get("added") or 1)
         if added > 1:
             reply += t("gateway.music.playlist_more", count=added - 1)
@@ -607,7 +616,7 @@ class GatewayVoiceMixin:
             return t("gateway.music.error_no_results")
         lines = [t("gateway.music.search_header", query=query)]
         for i, track in enumerate(results, 1):
-            line = t("gateway.music.queue_line", position=i, title=track.get("title") or "?")
+            line = t("gateway.music.queue_line", position=i, title=self._music_safe_title(track.get("title")))
             dur = self._format_track_duration(track.get("duration"))
             if dur:
                 line += f" ({dur})"
@@ -628,7 +637,7 @@ class GatewayVoiceMixin:
         result = await self._music_call(adapter.music_move, guild_id, from_position, to_position)
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
-        return t("gateway.music.moved", title=result.get("title") or "?",
+        return t("gateway.music.moved", title=self._music_safe_title(result.get("title")),
                  from_position=result.get("from_position", from_position),
                  to_position=result.get("to_position", to_position))
 
@@ -636,7 +645,7 @@ class GatewayVoiceMixin:
         result = await self._music_call(adapter.music_skip, guild_id)
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
-        return t("gateway.music.skipped", title=result.get("title") or "?")
+        return t("gateway.music.skipped", title=self._music_safe_title(result.get("title")))
 
     async def _music_pause_resume(self, event, adapter, guild_id, arg, *, pause: bool) -> str:
         fn = adapter.music_pause if pause else adapter.music_resume
@@ -647,7 +656,7 @@ class GatewayVoiceMixin:
             key = "gateway.music.already_paused" if pause else "gateway.music.already_playing"
         else:
             key = "gateway.music.paused" if pause else "gateway.music.resumed"
-        return t(key, title=result.get("title") or "?")
+        return t(key, title=self._music_safe_title(result.get("title")))
 
     async def _music_stop(self, event, adapter, guild_id, arg) -> str:
         result = await self._music_call(adapter.music_stop, guild_id)
@@ -709,7 +718,7 @@ class GatewayVoiceMixin:
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
         return t("gateway.music.removed", position=result.get("position", position),
-                 title=result.get("title") or "?")
+                 title=self._music_safe_title(result.get("title")))
 
     async def _music_clear_action(self, event, adapter, guild_id, arg) -> str:
         result = await self._music_call(adapter.music_clear, guild_id)
@@ -724,7 +733,7 @@ class GatewayVoiceMixin:
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
         key = "gateway.music.restarted" if result.get("restarted") else "gateway.music.back_playing"
-        return t(key, title=result.get("title") or "?")
+        return t(key, title=self._music_safe_title(result.get("title")))
 
     async def _music_undo_action(self, event, adapter, guild_id, arg) -> str:
         if not hasattr(adapter, "music_undo"):
@@ -732,7 +741,7 @@ class GatewayVoiceMixin:
         result = await self._music_call(adapter.music_undo, guild_id)
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
-        return t("gateway.music.undo_skip", title=result.get("title") or "?")
+        return t("gateway.music.undo_skip", title=self._music_safe_title(result.get("title")))
 
     async def _music_restart_action(self, event, adapter, guild_id, arg) -> str:
         if not hasattr(adapter, "music_restart"):
@@ -740,11 +749,11 @@ class GatewayVoiceMixin:
         result = await self._music_call(adapter.music_restart, guild_id)
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
-        return t("gateway.music.restarted", title=result.get("title") or "?")
+        return t("gateway.music.restarted", title=self._music_safe_title(result.get("title")))
 
     def _music_seek_reply(self, result: dict) -> str:
         position = self._format_track_duration(result.get("position_seconds")) or "0:00"
-        return t("gateway.music.seeked", title=result.get("title") or "?", position=position)
+        return t("gateway.music.seeked", title=self._music_safe_title(result.get("title")), position=position)
 
     async def _music_seek_action(self, event, adapter, guild_id, arg) -> str:
         if not hasattr(adapter, "music_seek"):
@@ -851,19 +860,20 @@ class GatewayVoiceMixin:
             return t("gateway.music.lyrics_sync_off")
         if hasattr(adapter, "music_set_lyrics_sync") and hasattr(
                 adapter, "music_timed_lyrics_available"):
-            # Turn on the panel's synced-lyrics window; only dump plain text
-            # when the track has no timed version to sync to.
-            result = await self._music_call(adapter.music_set_lyrics_sync, guild_id, True)
-            if not result.get("ok"):
-                return self._music_error_reply(result.get("error_code"))
+            # Check timed availability FIRST: only turn the synced window on
+            # when a timed version exists, so the plain-text fallback path
+            # doesn't leave sync enabled showing "unavailable" forever.
             timed = await self._music_call(adapter.music_timed_lyrics_available, guild_id)
             if timed.get("ok") and timed.get("available"):
+                result = await self._music_call(adapter.music_set_lyrics_sync, guild_id, True)
+                if not result.get("ok"):
+                    return self._music_error_reply(result.get("error_code"))
                 return t("gateway.music.lyrics_sync_on_panel")
         result = await self._music_call(adapter.music_lyrics, guild_id)
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
         lyrics = str(result.get("lyrics") or "").strip()
-        header = t("gateway.music.lyrics_header", title=result.get("title") or "?")
+        header = t("gateway.music.lyrics_header", title=self._music_safe_title(result.get("title")))
         if len(lyrics) > 1800:
             lyrics = lyrics[:1800].rsplit("\n", 1)[0] + "\n" + t("gateway.music.lyrics_truncated")
         return f"{header}\n{lyrics}"
@@ -903,13 +913,13 @@ class GatewayVoiceMixin:
             lines = [t("gateway.music.stats_recent_header")]
             for i, track in enumerate(recent[:10], 1):
                 lines.append(t("gateway.music.queue_line", position=i,
-                               title=track.get("title") or "?")
+                               title=self._music_safe_title(track.get("title")))
                              + self._music_requester_suffix(track))
             return "\n".join(lines)
         lines = [t("gateway.music.stats_total", count=stats.get("total_plays", 0))]
         for i, track in enumerate((stats.get("top_tracks") or [])[:5], 1):
             lines.append(t("gateway.music.queue_line", position=i,
-                           title=track.get("title") or "?")
+                           title=self._music_safe_title(track.get("title")))
                          + t("gateway.music.stats_plays", count=track.get("count", 0)))
         for entry in (stats.get("by_requester") or [])[:5]:
             name = (entry.get("requested_by_name") or entry.get("requested_by") or "?")
@@ -920,7 +930,7 @@ class GatewayVoiceMixin:
             lines.append(t("gateway.music.stats_recent_header"))
             for i, track in enumerate(recent[:5], 1):
                 lines.append(t("gateway.music.queue_line", position=i,
-                               title=track.get("title") or "?")
+                               title=self._music_safe_title(track.get("title")))
                              + self._music_requester_suffix(track))
         return "\n".join(lines)
 
@@ -999,7 +1009,7 @@ class GatewayVoiceMixin:
         token = (arg or "").strip().split()[0].rstrip("%") if (arg or "").strip() else ""
         try:
             value = int(float(token))
-        except ValueError:
+        except (ValueError, OverflowError):  # float("inf") overflows int()
             return None
         return value if 0 <= value <= 100 else None
 

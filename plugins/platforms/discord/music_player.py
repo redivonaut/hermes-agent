@@ -22,7 +22,6 @@ tracks.
 import asyncio
 import contextlib
 import hashlib
-import ipaddress
 import json
 import logging
 import random
@@ -41,18 +40,20 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 try:
     from music_lyrics import (_parse_vtt_text, _strip_synced_timestamps,
                               _synced_window, parse_synced_lyrics, parse_vtt_timed)
+    from music_sources import (MusicPlaybackError, _SPOTIFY_HOSTS,
+                               _YOUTUBE_HOSTS, _youtube_video_id,
+                               normalize_media_url)
 except ImportError:  # package-relative load (same fallback as the adapter)
     from .music_lyrics import (_parse_vtt_text, _strip_synced_timestamps,
                                _synced_window, parse_synced_lyrics, parse_vtt_timed)
+    from .music_sources import (MusicPlaybackError, _SPOTIFY_HOSTS,
+                                _YOUTUBE_HOSTS, _youtube_video_id,
+                                normalize_media_url)
 
 logger = logging.getLogger(__name__)
 
 MAX_QUEUE = 50
 MAX_PLAYLIST_TRACKS = 25
-_YOUTUBE_HOSTS = {
-    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
-    "youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com",
-}
 LOOP_MODES = ("off", "track", "queue")
 _LOOP_ALIASES = {
     "off": "off", "none": "off", "false": "off", "0": "off",
@@ -88,19 +89,6 @@ CACHE_MAX_BYTES = 300 * 1024 * 1024
 CACHE_MAX_FILES = 150
 CACHE_MAX_TRACK_SECONDS = 3600
 _STREAM_CACHE_MAX = 8
-_SOUNDCLOUD_HOSTS = {"soundcloud.com", "www.soundcloud.com",
-                     "m.soundcloud.com", "on.soundcloud.com"}
-_SPOTIFY_HOSTS = {"open.spotify.com"}
-_MEDIA_SUFFIXES = {".mp3", ".m4a", ".ogg", ".oga", ".wav", ".flac", ".aac",
-                   ".opus", ".webm", ".mp4", ".m4v", ".mov", ".mkv"}
-
-
-class MusicPlaybackError(Exception):
-    """Expected playback failure; ``code`` is a stable token the gateway maps to a reply."""
-
-    def __init__(self, code: str):
-        super().__init__(code)
-        self.code = code
 
 
 @dataclass(frozen=True)
@@ -139,96 +127,6 @@ class Track:
             autoplay=bool(data.get("autoplay")),
             thumbnail=str(data["thumbnail"]) if data.get("thumbnail") else None,
         )
-
-
-def _youtube_video_id(host: str, path: str, query: dict[str, list[str]]) -> str:
-    if host == "youtu.be":
-        return path.strip("/").split("/")[0]
-    if path.startswith("/watch"):
-        return query.get("v", [""])[0]
-    if path.startswith(("/shorts/", "/live/", "/embed/", "/clip/")):
-        parts = path.split("/")
-        return parts[2] if len(parts) > 2 else ""
-    return ""
-
-
-def _blocked_media_host(host: str) -> bool:
-    """Loopback/link-local/unspecified hosts (incl. the cloud metadata
-    address) are never legitimate music sources; RFC1918 LAN hosts stay
-    allowed so self-hosted files on the home network still play."""
-    if host in ("localhost",) or host.endswith(".localhost"):
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
-
-
-def normalize_media_url(raw: str) -> tuple[str, bool]:
-    """Validate a user-supplied link; return ``(normalized_url, is_playlist)``.
-
-    Supported: YouTube (a watch URL carrying ``list=`` still reduces to the
-    single video), SoundCloud tracks/sets, Bandcamp track/album pages,
-    Spotify track/episode/album/playlist (mapped to YouTube matches at
-    extraction time), and direct media-file URLs. Raises
-    :class:`MusicPlaybackError` (``unsupported_url`` / ``bad_url``).
-    """
-    text = (raw or "").strip().strip("<>").split()[0] if (raw or "").strip() else ""
-    if not text:
-        raise MusicPlaybackError("bad_url")
-    if "://" not in text:
-        text = "https://" + text
-    parsed = urlparse(text)
-    if parsed.scheme not in ("http", "https"):
-        raise MusicPlaybackError("bad_url")
-    if parsed.username or parsed.password:
-        raise MusicPlaybackError("bad_url")
-    host = (parsed.hostname or "").lower()
-    if not host:
-        raise MusicPlaybackError("bad_url")
-    if _blocked_media_host(host):
-        raise MusicPlaybackError("unsupported_url")
-    path = parsed.path or ""
-    query = parse_qs(parsed.query)
-    if host in _YOUTUBE_HOSTS:
-        video_id = _youtube_video_id(host, path, query)
-        if video_id:
-            return f"https://www.youtube.com/watch?v={quote(video_id, safe='-_')}", False
-        playlist_id = query.get("list", [""])[0]
-        if playlist_id or path.startswith("/playlist"):
-            if not playlist_id:
-                raise MusicPlaybackError("bad_url")
-            return f"https://www.youtube.com/playlist?list={quote(playlist_id, safe='-_')}", True
-        raise MusicPlaybackError("bad_url")
-    if host in _SPOTIFY_HOSTS:
-        parts = [p for p in path.split("/") if p]
-        if parts and parts[0].startswith("intl-"):
-            parts = parts[1:]
-        if len(parts) >= 2 and parts[0] in ("track", "episode"):
-            return f"https://open.spotify.com/{parts[0]}/{parts[1]}", False
-        if len(parts) >= 2 and parts[0] in ("album", "playlist"):
-            return f"https://open.spotify.com/{parts[0]}/{parts[1]}", True
-        raise MusicPlaybackError("bad_url")
-    if not path.strip("/"):
-        raise MusicPlaybackError("unsupported_url")
-    lowered = path.lower()
-    if host in _SOUNDCLOUD_HOSTS:
-        return f"https://{host}{path}", "/sets/" in lowered
-    if host == "bandcamp.com" or host.endswith(".bandcamp.com"):
-        return f"https://{host}{path}", "/album/" in lowered
-    if any(lowered.endswith(ext) for ext in _MEDIA_SUFFIXES):
-        rebuilt = f"{parsed.scheme}://{parsed.netloc}{path}"
-        if parsed.query:
-            rebuilt += f"?{parsed.query}"
-        return rebuilt, False
-    raise MusicPlaybackError("unsupported_url")
-
-
-def normalize_youtube_url(raw: str) -> tuple[str, bool]:
-    """Back-compat alias: validates any supported music link (see
-    :func:`normalize_media_url`)."""
-    return normalize_media_url(raw)
 
 
 def _import_ytdlp():
@@ -1570,14 +1468,38 @@ class MusicPlayer:
         self._notify_state_change("queue_changed", None)
         return {"ok": True, "cleared": cleared}
 
-    async def close(self) -> None:
-        """Stop playback and release the mixer slot (voice disconnect path)."""
+    async def close(self, *, teardown: bool = False) -> None:
+        """Stop playback and release the mixer slot (voice disconnect path).
+
+        ``teardown`` (gateway shutdown/disconnect): halt the machinery but
+        preserve the queue — the interrupted track returns to the queue head
+        in persisted state, so a graceful restart resumes where things left
+        off instead of wiping the queue like an explicit stop/leave does."""
         try:
-            await self.stop()
+            if teardown:
+                await self._halt_for_teardown()
+            else:
+                await self.stop()
         finally:
             mixer = self._mixer()
             if mixer is not None:
                 mixer.clear_music()
+
+    async def _halt_for_teardown(self) -> None:
+        async with self._lock:
+            if self.current is not None:
+                self._queue.appendleft(self.current)
+            self._stop_requested = True
+            self._skip_requested = True
+        self._cancel_background()
+        self._signal_advance()
+        self._terminate_proc()
+        task = self._supervisor
+        if task is not None and task is not asyncio.current_task():
+            await asyncio.gather(task, return_exceptions=True)
+        self._stop_requested = False
+        self.paused = False
+        self._persist()
 
     def set_volume(self, volume: float) -> dict[str, Any]:
         self.volume = max(0.0, min(1.0, float(volume)))
@@ -1881,6 +1803,27 @@ class MusicPlayer:
             if not cancelled:
                 self._notify_state_change("queue_changed", None)
 
+    async def _resolve_segment_stream(
+            self, track: Track, cached_file: Optional[Any]
+    ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+        """Stream URL (+ measured loudnorm for cached files) for one producer
+        segment: local cache file first, then the in-memory stream cache
+        (seek/preset restarts skip yt-dlp re-extraction), then extraction.
+        None after recording the skip when extraction fails."""
+        if cached_file is not None:
+            return str(cached_file), load_measured_loudnorm(cached_file)
+        if track.url in self._stream_cache:
+            return self._stream_cache[track.url], None
+        try:
+            stream_url = await asyncio.to_thread(resolve_stream_url, track.url)
+        except MusicPlaybackError as e:
+            self._record_skipped(track, e.code)
+            return None, None
+        self._stream_cache[track.url] = stream_url
+        while len(self._stream_cache) > _STREAM_CACHE_MAX:
+            self._stream_cache.pop(next(iter(self._stream_cache)))
+        return stream_url, None
+
     async def _play_current(self) -> str:
         """Play ``self.current``; return "ended", "skipped", "back", "sleep",
         or "error". Runs as producer segments: a seek/restart request ends
@@ -1892,23 +1835,9 @@ class MusicPlayer:
         first_segment = True
         while True:
             cached_file = find_cached_track(self._cache_dir, track.url)
-            measured: Optional[dict[str, Any]] = None
-            if cached_file is not None:
-                stream_url = str(cached_file)
-                measured = load_measured_loudnorm(cached_file)
-            elif track.url in self._stream_cache:
-                stream_url = self._stream_cache[track.url]
-            else:
-                try:
-                    stream_url = await asyncio.to_thread(resolve_stream_url, track.url)
-                except MusicPlaybackError as e:
-                    self._record_skipped(track, e.code)
-                    return "error"
-                # Remember it so seek/preset restarts of this track don't pay
-                # a fresh yt-dlp extraction before the producer can spawn.
-                self._stream_cache[track.url] = stream_url
-                while len(self._stream_cache) > _STREAM_CACHE_MAX:
-                    self._stream_cache.pop(next(iter(self._stream_cache)))
+            stream_url, measured = await self._resolve_segment_stream(track, cached_file)
+            if stream_url is None:
+                return "error"
             mixer = self._mixer()
             if mixer is None:
                 self._record_skipped(track, "no_mixer")

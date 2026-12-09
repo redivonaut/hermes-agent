@@ -275,6 +275,32 @@ async def _maybe_await(value):
     return value
 
 
+async def _defer_ephemeral(interaction) -> bool:
+    """Ack the interaction before slow work (Discord's initial-response
+    window is ~3s; yt-dlp extraction/search can take far longer). True when
+    deferred — replies must then go through followup. Best-effort: an
+    already-responded/expired interaction falls back to response replies."""
+    defer = getattr(getattr(interaction, "response", None), "defer", None)
+    if not callable(defer):
+        return False
+    try:
+        await _maybe_await(defer(ephemeral=True))
+        return True
+    except Exception:  # health: allow BLE001 -- defer is best-effort; slow path still runs
+        logger.debug("[Discord] music panel defer failed", exc_info=True)
+        return False
+
+
+async def _reply_ephemeral(interaction, deferred: bool, content, **kwargs) -> None:
+    kwargs.setdefault("ephemeral", True)
+    if deferred:
+        send = getattr(getattr(interaction, "followup", None), "send", None)
+        if callable(send):
+            await _maybe_await(send(content, **kwargs))
+            return
+    await _maybe_await(interaction.response.send_message(content, **kwargs))
+
+
 def _ok_reply_fmt(result: dict) -> dict[str, Any]:
     """Interpolation values for a panel action's ok reply (shared by both views)."""
     position = result.get("position", "?")
@@ -442,17 +468,18 @@ class MusicPanelView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         try:
             result = await factory(guild_id)
         except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
             logger.debug("[Discord] music panel action failed", exc_info=True)
             result = {"ok": False, "error_code": "generic"}
         if result.get("ok"):
-            await interaction.response.send_message(
-                t(ok_key, **_ok_reply_fmt(result)), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   t(ok_key, **_ok_reply_fmt(result)))
         else:
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
         await self._refresh(interaction)
 
     @discord.ui.button(label="Play link", custom_id="music_panel:play",
@@ -480,6 +507,7 @@ class MusicPanelView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         try:
             snapshot = self._adapter.music_status(guild_id)
         except Exception:  # health: allow BLE001 -- toggle reads are best-effort
@@ -496,11 +524,11 @@ class MusicPanelView(discord.ui.View):
             result = {"ok": False, "error_code": "generic"}
         key = "gateway.music.resumed" if paused else "gateway.music.paused"
         if result.get("ok"):
-            await interaction.response.send_message(
-                t(key, title=result.get("title") or "?"), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   t(key, title=result.get("title") or "?"))
         else:
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
         await self._refresh(interaction)
 
     @discord.ui.button(label="Previous", custom_id="music_panel:back",
@@ -562,6 +590,7 @@ class MusicPanelView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         try:
             snapshot = self._adapter.music_status(guild_id)
         except Exception:  # health: allow BLE001 -- toggle reads are best-effort
@@ -578,10 +607,10 @@ class MusicPanelView(discord.ui.View):
         if result.get("ok"):
             key = ("gateway.music.lyrics_sync_on" if result.get("lyrics_sync_enabled")
                    else "gateway.music.lyrics_sync_off")
-            await interaction.response.send_message(t(key), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred, t(key))
         else:
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
         await self._refresh(interaction)
 
     @discord.ui.button(label="Sleep", custom_id="music_panel:sleep",
@@ -663,17 +692,18 @@ class MusicMoreView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         try:
             result = await _maybe_await(factory(guild_id))
         except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
             logger.debug("[Discord] music More-panel action failed", exc_info=True)
             result = {"ok": False, "error_code": "generic"}
         if result.get("ok"):
-            await interaction.response.send_message(
-                t(ok_key, **_ok_reply_fmt(result)), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   t(ok_key, **_ok_reply_fmt(result)))
         else:
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
         await self._refresh_all(interaction)
 
     @discord.ui.button(label="Restart", custom_id="music_panel:restart",
@@ -689,6 +719,7 @@ class MusicMoreView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         try:
             result = await _maybe_await(self._adapter.music_loop(guild_id))
         except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
@@ -698,10 +729,10 @@ class MusicMoreView(discord.ui.View):
             key = {"track": "gateway.music.loop_track", "queue": "gateway.music.loop_queue",
                    "off": "gateway.music.loop_off"}.get(
                         result.get("loop_mode"), "gateway.music.loop_off")
-            await interaction.response.send_message(t(key), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred, t(key))
         else:
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
         await self._refresh_all(interaction)
 
     @discord.ui.button(label="Shuffle", custom_id="music_panel:shuffle",
@@ -718,6 +749,7 @@ class MusicMoreView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         try:
             result = await _maybe_await(self._adapter.music_autoplay(guild_id, None))
         except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
@@ -726,10 +758,10 @@ class MusicMoreView(discord.ui.View):
         if result.get("ok"):
             key = ("gateway.music.autoplay_on" if result.get("autoplay_enabled")
                    else "gateway.music.autoplay_off")
-            await interaction.response.send_message(t(key), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred, t(key))
         else:
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
         await self._refresh_all(interaction)
 
     @discord.ui.button(label="Preset", custom_id="music_panel:preset",
@@ -738,18 +770,19 @@ class MusicMoreView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         try:
             result = await _maybe_await(self._adapter.music_preset(guild_id, None))
         except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
             logger.debug("[Discord] music More-panel preset action failed", exc_info=True)
             result = {"ok": False, "error_code": "generic"}
         if result.get("ok"):
-            await interaction.response.send_message(
-                t("gateway.music.preset_set", preset=result.get("audio_preset") or "?"),
-                ephemeral=True)
+            await _reply_ephemeral(
+                interaction, deferred,
+                t("gateway.music.preset_set", preset=result.get("audio_preset") or "?"))
         else:
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
         await self._refresh_all(interaction)
 
     @discord.ui.button(label="Stats", custom_id="music_panel:stats",
@@ -768,6 +801,7 @@ class MusicMoreView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         try:
             snapshot = self._adapter.music_status(guild_id)
         except Exception:  # health: allow BLE001 -- toggle reads are best-effort
@@ -784,10 +818,10 @@ class MusicMoreView(discord.ui.View):
         if result.get("ok"):
             key = ("gateway.music.duplicates_on" if result.get("block_duplicates")
                    else "gateway.music.duplicates_off")
-            await interaction.response.send_message(t(key), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred, t(key))
         else:
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
         await self._refresh_all(interaction)
 
     @discord.ui.button(label="Clear", custom_id="music_panel:clear",
@@ -809,10 +843,11 @@ class MusicMoreView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         await _maybe_await(self._adapter.music_stop(guild_id))
         await self._adapter.leave_voice_channel(guild_id)
-        await interaction.response.send_message(
-            t("platform.discord.music_panel.left"), ephemeral=True)
+        await _reply_ephemeral(interaction, deferred,
+                               t("platform.discord.music_panel.left"))
         await self._refresh_all(interaction)
 
     @discord.ui.button(label="Delete panel", custom_id="music_panel:panel_delete",
@@ -821,6 +856,7 @@ class MusicMoreView(discord.ui.View):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        deferred = await _defer_ephemeral(interaction)
         delete = getattr(self._adapter, "delete_music_panel", None)
         try:
             deleted = await _maybe_await(delete(guild_id)) if callable(delete) else False
@@ -829,7 +865,7 @@ class MusicMoreView(discord.ui.View):
             deleted = False
         key = ("gateway.music.panel_deleted" if deleted
                else "gateway.music.error_no_panel")
-        await interaction.response.send_message(t(key), ephemeral=True)
+        await _reply_ephemeral(interaction, deferred, t(key))
         await self._refresh_all(interaction)
 
 
@@ -856,7 +892,7 @@ class MusicVolumeModal(discord.ui.Modal):
         raw = self.percent_input.value.strip().rstrip("%")
         try:
             percent = int(float(raw))
-        except ValueError:
+        except (ValueError, OverflowError):  # float("inf") overflows int()
             percent = -1
         if not 0 <= percent <= 100:
             await interaction.response.send_message(
@@ -983,6 +1019,9 @@ class MusicUrlModal(discord.ui.Modal):
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
+        # Extraction is network-bound and can far exceed Discord's ~3s
+        # initial-response window: defer first, answer via followup.
+        deferred = await _defer_ephemeral(interaction)
         result = await self._adapter.play_music_for_user(
             guild_id, self.url_input.value.strip(),
             user_id=interaction.user.id,
@@ -990,11 +1029,11 @@ class MusicUrlModal(discord.ui.Modal):
             channel=interaction.channel,
             play_next=self._play_next)
         if not result.get("ok"):
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
             return
         reply = await _play_reply(result, play_next=self._play_next)
-        await interaction.response.send_message(reply, ephemeral=True)
+        await _reply_ephemeral(interaction, deferred, reply)
 
 
 async def _play_reply(result: dict, *, play_next: bool = False) -> str:
@@ -1031,11 +1070,11 @@ class MusicSearchModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await _gate(self._adapter, interaction):
             return
+        deferred = await _defer_ephemeral(interaction)
         query = self.query_input.value.strip()
         search = getattr(self._adapter, "search_music", None)
         if not callable(search) or not query:
-            await interaction.response.send_message(
-                error_text("no_results"), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred, error_text("no_results"))
             return
         try:
             result = await _maybe_await(search(query))
@@ -1043,18 +1082,18 @@ class MusicSearchModal(discord.ui.Modal):
             logger.debug("[Discord] music search action failed", exc_info=True)
             result = {"ok": False, "error_code": "generic"}
         if not result.get("ok"):
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
             return
         results = result.get("results") or []
         if not results:
-            await interaction.response.send_message(
-                error_text("no_results"), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred, error_text("no_results"))
             return
         view = MusicSearchView(self._adapter, self._panel_view, results,
                                guild_id=interaction.guild.id)
-        await interaction.response.send_message(
-            t("platform.discord.music_panel.search_pick"), view=view, ephemeral=True)
+        await _reply_ephemeral(interaction, deferred,
+                               t("platform.discord.music_panel.search_pick"),
+                               view=view)
 
 
 class MusicSearchView(discord.ui.View):
@@ -1082,11 +1121,11 @@ class MusicSearchView(discord.ui.View):
     async def _on_select(self, interaction: discord.Interaction) -> None:
         if not await _gate(self._adapter, interaction):
             return
+        deferred = await _defer_ephemeral(interaction)
         values = (interaction.data or {}).get("values") or []
         url = str(values[0]) if values else ""
         if not url:
-            await interaction.response.send_message(
-                error_text("no_results"), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred, error_text("no_results"))
             return
         result = await self._adapter.play_music_for_user(
             self._guild_id, url,
@@ -1094,11 +1133,10 @@ class MusicSearchView(discord.ui.View):
             user_name=getattr(interaction.user, "display_name", None),
             channel=interaction.channel)
         if not result.get("ok"):
-            await interaction.response.send_message(
-                error_text(result.get("error_code")), ephemeral=True)
+            await _reply_ephemeral(interaction, deferred,
+                                   error_text(result.get("error_code")))
             return
-        await interaction.response.send_message(
-            await _play_reply(result), ephemeral=True)
+        await _reply_ephemeral(interaction, deferred, await _play_reply(result))
         # Retire the picker so it can't enqueue twice, then refresh the panel.
         message = getattr(interaction, "message", None)
         edit = getattr(message, "edit", None)
