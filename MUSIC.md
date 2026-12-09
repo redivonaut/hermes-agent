@@ -40,7 +40,9 @@ catalog plugin would need.
 - `plugins/platforms/discord/music_panel.py` — persistent panel, ephemeral
   More view, modals, radio-tuner embed
 - `plugins/platforms/discord/adapter.py` — `music_*` facade, panel
-  persistence (`panels.json`), now-playing display/announcements
+  persistence (`panels.json`), voice-session records
+  (`voice-sessions.json`) with restart restore/rejoin, now-playing
+  display/announcements
 - `gateway/run_voice.py` — `/music` command handler
 - Tests: `tests/gateway/test_discord_music.py`,
   `tests/gateway/test_discord_music_panel.py`

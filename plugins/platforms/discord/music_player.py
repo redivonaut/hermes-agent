@@ -1209,9 +1209,10 @@ class MusicPlayer:
         """Stop playback and release the mixer slot (voice disconnect path).
 
         ``teardown`` (gateway shutdown/disconnect): halt the machinery but
-        preserve the queue — the interrupted track returns to the queue head
-        in persisted state, so a graceful restart resumes where things left
-        off instead of wiping the queue like an explicit stop/leave does."""
+        preserve the queue and paused state — the interrupted track returns
+        to the queue head in persisted state, so a graceful restart resumes
+        where things left off (or stays paused) instead of wiping the queue
+        like an explicit stop/leave does."""
         try:
             if teardown:
                 await self._halt_for_teardown()
@@ -1235,7 +1236,8 @@ class MusicPlayer:
         if task is not None and task is not asyncio.current_task():
             await asyncio.gather(task, return_exceptions=True)
         self._stop_requested = False
-        self.paused = False
+        # Deliberately keep ``paused``: teardown persists for restart-restore,
+        # which must not auto-resume a session the user had paused.
         self._persist()
 
     def set_volume(self, volume: float) -> dict[str, Any]:

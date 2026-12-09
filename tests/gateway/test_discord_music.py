@@ -660,6 +660,22 @@ class TestMusicPlayer:
         assert [t["title"] for t in snap["queue"]] == ["Song aaa", "Song bbb", "Song ccc"]
 
     @pytest.mark.asyncio
+    async def test_teardown_close_preserves_paused_for_restart(self, fake_player_env, tmp_path):
+        _player, adapter = fake_player_env
+        state = tmp_path / "music" / "111.json"
+        player = mp.MusicPlayer(adapter, 111, state_path=state)
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await player.enqueue("https://www.youtube.com/watch?v=bbb")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        assert player.pause()["ok"] is True
+        await player.close(teardown=True)
+        restored = mp.MusicPlayer(adapter, 111, state_path=state)
+        snap = restored.snapshot()
+        assert snap["paused"] is True
+        assert [t["title"] for t in snap["queue"]] == ["Song aaa", "Song bbb"]
+
+    @pytest.mark.asyncio
     async def test_paused_state_persists_for_restart(self, fake_player_env, tmp_path):
         _player, adapter = fake_player_env
         state = tmp_path / "music" / "111.json"
