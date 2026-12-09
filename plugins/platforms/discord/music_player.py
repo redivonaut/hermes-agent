@@ -372,7 +372,7 @@ def _spotify_embed_tracks(url: str) -> list[tuple[str, str]]:
 def _clean_search_title(title: str) -> str:
     """Strip release-video noise ('(Official Music Video)' etc.) for searches."""
     cleaned = re.sub(
-        r"[\(\[][^\)\]]*\b(official|music video|audio|lyric|visualizer|hd|4k|remastered|vevo)\b[^\)\]]*[\)\]]",
+        r"[\(\[][^\)\]]*\b(official|music video|m/v|mv|audio|lyric|visualizer|hd|4k|remastered|vevo)\b[^\)\]]*[\)\]]",
         "", title or "", flags=re.IGNORECASE)
     return " ".join(cleaned.split()).strip(" -|") or (title or "").strip()
 

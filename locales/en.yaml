@@ -660,6 +660,7 @@ gateway:
     preset_status: "🎚 Audio preset: {preset}"
     preset_status_now: "🎚 Audio preset is **{preset}** (off, bass, night, vocal)."
     error_bad_preset: "Preset must be off, bass, night, or vocal — e.g. `/music preset bass`."
+    error_bad_volume: "Use a volume from 0 to 100."
     lyrics_header: "🎤 Lyrics — **{title}**"
     lyrics_truncated: "…(truncated)"
     stats_total: "📊 {count} track play(s) in this server."
@@ -1395,7 +1396,7 @@ platform:
       left: "⏹ Stopped and left the voice channel."
       url_modal_title: "Play a music link"
       next_modal_title: "Play a music link next"
-      url_label: "Music link (YouTube, SoundCloud, Bandcamp, Spotify, or media file)"
+      url_label: "Music link (YouTube, SoundCloud, Bandcamp…)"
       search_modal_title: "Search YouTube"
       search_label: "Song name or keywords"
       search_placeholder: "Pick a match…"
@@ -1408,6 +1409,10 @@ platform:
       last_skipped_line: "⚠️ Last skipped: **{title}** ({reason})"
       autoplay_line: "📻 Autoplay on"
       preset_line: "🎚 Preset: {preset}"
+      volume_modal_title: "Set volume"
+      volume_label: "Volume percent (0-100)"
+      sleep_modal_title: "Sleep timer"
+      sleep_label: "Minutes, 'track', or 'off'"
     security:
       unauthorized_slash_alert: "⚠️ Unauthorized Discord slash attempt\nUser: {user_name} ({user_id})\nChannel: {chan_id} (guild {guild_id})\nCommand: {command_text}\nReason: {reason}"
     thread:

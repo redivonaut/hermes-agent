@@ -4328,6 +4328,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return False
         self._register_music_panel_view()
         view = self._music_panel_view()
+        sync = getattr(view, "_sync_dynamic_controls", None)
+        if callable(sync):
+            sync(guild_id)
         module = _music_panel_module()
         message = await channel.send(
             embed=module.build_music_panel_embed(self, guild_id), view=view)

@@ -31,31 +31,40 @@ _ERROR_CODES = {
     "queue_full", "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected",
     "numpy_missing", "not_in_voice", "join_failed", "invalid_position",
     "bad_loop_mode", "no_results", "no_previous", "nothing_to_undo", "bad_seek",
-    "bad_sleep", "bad_preset",
+    "bad_sleep", "bad_preset", "bad_volume",
 }
 
-# Panel layout: Discord allows 5 action rows; the volume select owns the last
-# one, so buttons live in four semantic groups (add / transport / seek /
-# queue+destructive), ordered left-to-right as listed.
+# Panel layout: Discord allows 5 action rows of 5 buttons. Semantic groups
+# (add / transport / seek / queue modes / system), ordered left-to-right as
+# listed. Volume is a modal button (not a select) so every feature fits.
 _PANEL_ROWS = {
     "music_panel:play": 0, "music_panel:search": 0,
-    "music_panel:next": 0, "music_panel:queue": 0,
+    "music_panel:next": 0, "music_panel:queue": 0, "music_panel:volume": 0,
     "music_panel:back": 1, "music_panel:pause": 1,
-    "music_panel:resume": 1, "music_panel:skip": 1,
+    "music_panel:resume": 1, "music_panel:skip": 1, "music_panel:lyrics": 1,
     "music_panel:seek_back10": 2, "music_panel:restart": 2,
-    "music_panel:seek_fwd10": 2, "music_panel:undo": 2,
+    "music_panel:seek_fwd10": 2, "music_panel:undo": 2, "music_panel:sleep": 2,
     "music_panel:loop": 3, "music_panel:shuffle": 3,
-    "music_panel:clear": 3, "music_panel:stop": 3, "music_panel:leave": 3,
-    "music_panel:volume": 4,
+    "music_panel:autoplay": 3, "music_panel:preset": 3,
+    "music_panel:stats": 4, "music_panel:clear": 4,
+    "music_panel:stop": 4, "music_panel:leave": 4,
 }
 _PANEL_ORDER = [
     "music_panel:play", "music_panel:search", "music_panel:next",
-    "music_panel:queue", "music_panel:back", "music_panel:pause",
-    "music_panel:resume", "music_panel:skip", "music_panel:seek_back10",
-    "music_panel:restart", "music_panel:seek_fwd10", "music_panel:undo",
-    "music_panel:loop", "music_panel:shuffle", "music_panel:clear",
-    "music_panel:stop", "music_panel:leave", "music_panel:volume",
+    "music_panel:queue", "music_panel:volume", "music_panel:back",
+    "music_panel:pause", "music_panel:resume", "music_panel:skip",
+    "music_panel:lyrics", "music_panel:seek_back10", "music_panel:restart",
+    "music_panel:seek_fwd10", "music_panel:undo", "music_panel:sleep",
+    "music_panel:loop", "music_panel:shuffle", "music_panel:autoplay",
+    "music_panel:preset", "music_panel:stats", "music_panel:clear",
+    "music_panel:stop", "music_panel:leave",
 ]
+# Buttons that only make sense while a track is loaded.
+_PLAYBACK_ONLY = (
+    "music_panel:skip", "music_panel:back", "music_panel:restart",
+    "music_panel:seek_back10", "music_panel:seek_fwd10", "music_panel:undo",
+    "music_panel:lyrics", "music_panel:sleep",
+)
 
 
 def error_text(code: Optional[str]) -> str:
@@ -79,7 +88,9 @@ def _panel_title(track: dict) -> str:
     title = str(track.get("title") or "?")
     if callable(_clean_search_title):
         title = _clean_search_title(title) or title
-    label = title.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    # Drop (don't backslash-escape) brackets: embeds render "\[" literally,
+    # and a stray "]" would break the markdown link anyway.
+    label = title.replace("[", "").replace("]", "")
     url = track.get("url")
     if isinstance(url, str) and url.startswith(("http://", "https://")):
         return f"[{label}]({url})"
@@ -159,6 +170,34 @@ def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[
     return lines
 
 
+def _format_panel_stats(stats: dict) -> str:
+    """Ephemeral stats text for the Stats button (mirrors the gateway's
+    /music stats format)."""
+    if not isinstance(stats, dict):
+        stats = {}
+    lines = [t("gateway.music.stats_total", count=stats.get("total_plays", 0))]
+    for i, track in enumerate((stats.get("top_tracks") or [])[:5], 1):
+        if isinstance(track, dict):
+            lines.append(t("gateway.music.queue_line", position=i,
+                           title=_panel_title(track))
+                         + t("gateway.music.stats_plays", count=track.get("count", 0)))
+    for entry in (stats.get("by_requester") or [])[:5]:
+        if isinstance(entry, dict):
+            name = entry.get("requested_by_name") or entry.get("requested_by") or "?"
+            safe = str(name).replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+            lines.append(t("gateway.music.stats_requester", name=safe,
+                           count=entry.get("count", 0)))
+    recent = [r for r in (stats.get("recent") or []) if isinstance(r, dict)]
+    if recent:
+        lines.append(t("gateway.music.stats_recent_header"))
+        for i, track in enumerate(recent[:5], 1):
+            lines.append(t("gateway.music.queue_line", position=i,
+                           title=_panel_title(track)) + _requester_suffix(track))
+    elif not stats.get("total_plays"):
+        lines.append(t("gateway.music.stats_no_recent"))
+    return "\n".join(lines)
+
+
 def build_music_panel_embed(adapter: Any, guild_id: int) -> discord.Embed:
     embed = discord.Embed(
         title=t("platform.discord.music_panel.title"),
@@ -216,7 +255,44 @@ class MusicPanelView(discord.ui.View):
     def remember_message(self, guild_id: int, message: discord.Message) -> None:
         self._last_messages[int(guild_id)] = message
 
+    def _sync_dynamic_controls(self, guild_id: int) -> None:
+        """Reflect playback state on the shared view before an edit: playback
+        buttons disable while idle, Pause/Resume mirror the paused state, the
+        Autoplay button highlights when on, and the Preset button names the
+        current preset. Each message carries its own component snapshot, so
+        syncing per edit is correct per guild. Best-effort."""
+        try:
+            snapshot = self._adapter.music_status(guild_id)
+        except Exception:  # health: allow BLE001 -- control sync is cosmetic
+            logger.debug("[Discord] music panel control sync failed", exc_info=True)
+            return
+        if not isinstance(snapshot, dict):
+            return
+        by_id = {getattr(c, "custom_id", None): c for c in self.children}
+        playing = snapshot.get("current") is not None
+        paused = bool(snapshot.get("paused"))
+
+        def _set_disabled(custom_id: str, disabled: bool) -> None:
+            item = by_id.get(custom_id)
+            if item is not None:
+                item.disabled = disabled
+
+        for custom_id in _PLAYBACK_ONLY:
+            _set_disabled(custom_id, not playing)
+        _set_disabled("music_panel:pause", not playing or paused)
+        _set_disabled("music_panel:resume", not playing or not paused)
+        autoplay_item = by_id.get("music_panel:autoplay")
+        if autoplay_item is not None:
+            autoplay_item.style = (discord.ButtonStyle.success
+                                   if snapshot.get("autoplay_enabled")
+                                   else discord.ButtonStyle.secondary)
+        preset_item = by_id.get("music_panel:preset")
+        if preset_item is not None:
+            preset = str(snapshot.get("audio_preset") or "off")
+            preset_item.label = preset.capitalize() if preset != "off" else "Preset"
+
     async def _edit_panel_message(self, guild_id: int, message) -> None:
+        self._sync_dynamic_controls(guild_id)
         try:
             await message.edit(
                 embed=build_music_panel_embed(self._adapter, guild_id), view=self)
@@ -400,19 +476,227 @@ class MusicPanelView(discord.ui.View):
             await interaction.response.send_modal(
                 MusicUrlModal(self._adapter, play_next=True))
 
-    @discord.ui.select(placeholder="Volume", custom_id="music_panel:volume", options=[
-        discord.SelectOption(label="25%", value="25"),
-        discord.SelectOption(label="50%", value="50"),
-        discord.SelectOption(label="75%", value="75"),
-        discord.SelectOption(label="100%", value="100"),
-    ])
-    async def volume_select(self, interaction: discord.Interaction, select: discord.ui.Select):
-        await self._run(
-            interaction,
-            lambda gid: _maybe_await(
-                self._adapter.music_set_volume(gid, int(select.values[0]) / 100.0)),
-            "gateway.music.volume_set")
+    @discord.ui.button(label="Volume", custom_id="music_panel:volume",
+                       emoji="🔊", style=discord.ButtonStyle.secondary)
+    async def volume_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await _gate(self._adapter, interaction):
+            await interaction.response.send_modal(
+                MusicVolumeModal(self._adapter, self))
 
+    @discord.ui.button(label="Lyrics", custom_id="music_panel:lyrics",
+                       emoji="🎤", style=discord.ButtonStyle.secondary)
+    async def lyrics_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _gate(self._adapter, interaction):
+            return
+        guild_id = interaction.guild.id
+        defer = getattr(interaction.response, "defer", None)
+        if callable(defer):
+            await _maybe_await(defer(ephemeral=True))
+        try:
+            result = await _maybe_await(self._adapter.music_lyrics(guild_id))
+        except Exception:  # health: allow BLE001 -- lyrics lookup must answer the clicker, never raise into discord.py
+            logger.debug("[Discord] music panel lyrics action failed", exc_info=True)
+            result = {"ok": False, "error_code": "generic"}
+        if result.get("ok"):
+            lyrics = str(result.get("lyrics") or "").strip()
+            header = t("gateway.music.lyrics_header", title=result.get("title") or "?")
+            if len(lyrics) > 1800:
+                lyrics = lyrics[:1800].rsplit("\n", 1)[0] + "\n" + t("gateway.music.lyrics_truncated")
+            text = f"{header}\n{lyrics}"
+        else:
+            text = error_text(result.get("error_code"))
+        followup = getattr(interaction, "followup", None)
+        send = getattr(followup, "send", None) or interaction.response.send_message
+        await _maybe_await(send(text, ephemeral=True))
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="Sleep", custom_id="music_panel:sleep",
+                       emoji="💤", style=discord.ButtonStyle.secondary)
+    async def sleep_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await _gate(self._adapter, interaction):
+            await interaction.response.send_modal(
+                MusicSleepModal(self._adapter, self))
+
+    @discord.ui.button(label="Autoplay", custom_id="music_panel:autoplay",
+                       emoji="📻", style=discord.ButtonStyle.secondary)
+    async def autoplay_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _gate(self._adapter, interaction):
+            return
+        guild_id = interaction.guild.id
+        try:
+            result = await _maybe_await(self._adapter.music_autoplay(guild_id, None))
+        except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
+            logger.debug("[Discord] music panel autoplay action failed", exc_info=True)
+            result = {"ok": False, "error_code": "generic"}
+        if result.get("ok"):
+            key = ("gateway.music.autoplay_on" if result.get("autoplay_enabled")
+                   else "gateway.music.autoplay_off")
+            await interaction.response.send_message(t(key), ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                error_text(result.get("error_code")), ephemeral=True)
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="Preset", custom_id="music_panel:preset",
+                       emoji="🎚️", style=discord.ButtonStyle.secondary)
+    async def preset_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _gate(self._adapter, interaction):
+            return
+        guild_id = interaction.guild.id
+        try:
+            result = await _maybe_await(self._adapter.music_preset(guild_id, None))
+        except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
+            logger.debug("[Discord] music panel preset action failed", exc_info=True)
+            result = {"ok": False, "error_code": "generic"}
+        if result.get("ok"):
+            await interaction.response.send_message(
+                t("gateway.music.preset_set", preset=result.get("audio_preset") or "?"),
+                ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                error_text(result.get("error_code")), ephemeral=True)
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="Stats", custom_id="music_panel:stats",
+                       emoji="📊", style=discord.ButtonStyle.secondary)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _gate(self._adapter, interaction):
+            return
+        snapshot = self._adapter.music_status(interaction.guild.id)
+        stats = snapshot.get("stats") if isinstance(snapshot, dict) else None
+        await interaction.response.send_message(
+            _format_panel_stats(stats or {}), ephemeral=True)
+
+
+
+class MusicVolumeModal(discord.ui.Modal):
+    """Ask for a volume percent (0-100) for the Volume button."""
+
+    def __init__(self, adapter: Any, panel_view: Any = None):
+        super().__init__(title=t("platform.discord.music_panel.volume_modal_title"))
+        self._adapter = adapter
+        self._panel_view = panel_view
+        self.percent_input = discord.ui.TextInput(
+            label=t("platform.discord.music_panel.volume_label"),
+            placeholder="50",
+            required=True,
+            style=discord.TextStyle.short,
+            max_length=10,
+        )
+        self.add_item(self.percent_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await _gate(self._adapter, interaction):
+            return
+        guild_id = interaction.guild.id
+        raw = self.percent_input.value.strip().rstrip("%")
+        try:
+            percent = int(float(raw))
+        except ValueError:
+            percent = -1
+        if not 0 <= percent <= 100:
+            await interaction.response.send_message(
+                error_text("bad_volume"), ephemeral=True)
+            return
+        try:
+            result = await _maybe_await(
+                self._adapter.music_set_volume(guild_id, percent / 100.0))
+        except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
+            logger.debug("[Discord] music panel volume action failed", exc_info=True)
+            result = {"ok": False, "error_code": "generic"}
+        if result.get("ok"):
+            await interaction.response.send_message(
+                t("gateway.music.volume_set", percent=percent), ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                error_text(result.get("error_code")), ephemeral=True)
+        refresh = getattr(self._panel_view, "refresh_guild", None) if self._panel_view else None
+        if callable(refresh):
+            await _maybe_await(refresh(guild_id))
+
+
+class MusicSleepModal(discord.ui.Modal):
+    """Ask for a sleep-timer value: minutes, a duration like 90s/1h, 'track',
+    or 'off' — the panel equivalent of /music sleep."""
+
+    def __init__(self, adapter: Any, panel_view: Any = None):
+        super().__init__(title=t("platform.discord.music_panel.sleep_modal_title"))
+        self._adapter = adapter
+        self._panel_view = panel_view
+        self.value_input = discord.ui.TextInput(
+            label=t("platform.discord.music_panel.sleep_label"),
+            placeholder="30 / 90s / 1h / track / off",
+            required=True,
+            style=discord.TextStyle.short,
+            max_length=20,
+        )
+        self.add_item(self.value_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await _gate(self._adapter, interaction):
+            return
+        guild_id = interaction.guild.id
+        token = self.value_input.value.strip().split()[0].lower() if self.value_input.value.strip() else ""
+        try:
+            if token in {"off", "cancel", "none", "0"}:
+                result = await _maybe_await(self._adapter.music_sleep_off(guild_id))
+            elif token in {"track", "end", "current", "after"}:
+                result = await _maybe_await(self._adapter.music_sleep_after_track(guild_id))
+            else:
+                minutes = _parse_sleep_minutes(token)
+                if minutes is None:
+                    await interaction.response.send_message(
+                        error_text("bad_sleep"), ephemeral=True)
+                    return
+                result = await _maybe_await(
+                    self._adapter.music_sleep_minutes(guild_id, minutes))
+        except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
+            logger.debug("[Discord] music panel sleep action failed", exc_info=True)
+            result = {"ok": False, "error_code": "generic"}
+        if not result.get("ok"):
+            await interaction.response.send_message(
+                error_text(result.get("error_code")), ephemeral=True)
+        elif result.get("sleep_after_track"):
+            await interaction.response.send_message(
+                t("gateway.music.sleep_after_track_set"), ephemeral=True)
+        elif result.get("sleep_remaining_seconds") is None:
+            await interaction.response.send_message(
+                t("gateway.music.sleep_off"), ephemeral=True)
+        else:
+            duration = _fmt_duration(result.get("sleep_remaining_seconds")) or "?"
+            await interaction.response.send_message(
+                t("gateway.music.sleep_set", duration=duration), ephemeral=True)
+        refresh = getattr(self._panel_view, "refresh_guild", None) if self._panel_view else None
+        if callable(refresh):
+            await _maybe_await(refresh(guild_id))
+
+
+def _parse_sleep_minutes(token: str) -> Optional[float]:
+    """Sleep modal token to minutes: bare number = minutes; ``90s``/``2m``/
+    ``1h`` suffixes and ``1:30`` are durations. None when unparsable."""
+    text = (token or "").strip().lower()
+    if not text:
+        return None
+    if ":" in text:
+        parts = text.split(":")
+        if len(parts) != 2:
+            return None
+        try:
+            minutes, seconds = float(parts[0]), float(parts[1])
+        except ValueError:
+            return None
+        if minutes < 0 or seconds < 0 or seconds >= 60:
+            return None
+        return minutes + seconds / 60.0
+    suffix = text[-1:] if text and text[-1].isalpha() else ""
+    number = text[:-1] if suffix else text
+    try:
+        value = float(number)
+    except ValueError:
+        return None
+    if value < 0:
+        return None
+    return {"s": value / 60.0, "m": value, "h": value * 60.0}.get(suffix, value if not suffix else None)
 
 
 class MusicUrlModal(discord.ui.Modal):

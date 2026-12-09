@@ -163,6 +163,10 @@ class TestSpotifyAndLyricsHelpers:
         out = mp.related_tracks(seed, exclude_urls={"https://www.youtube.com/watch?v=seen"})
         assert [(t.title, t.autoplay) for t in out] == [("Good", True)]
 
+    def test_clean_search_title_strips_mv_tags(self):
+        assert mp._clean_search_title("[MV] Artist - Song (Official Music Video)") == "Artist - Song"
+        assert mp._clean_search_title("Artist - Song [M/V]") == "Artist - Song"
+
     def test_vtt_and_synced_lyrics_cleanup(self):
         vtt = ("WEBVTT\n\n00:00.000 --> 00:02.000\nHello <b>wor</b>ld\n\n"
                "00:02.000 --> 00:04.000\nHello world again\n\n"
@@ -1257,8 +1261,15 @@ def _make_panel_adapter(allowed=True):
         "position_seconds": 65.0, "remaining_seconds": 122.0,
         "queue_remaining_seconds": 187.0, "sleep_remaining_seconds": None,
         "sleep_after_track": False, "autoplay_enabled": True, "audio_preset": "bass",
-        "queue": [{"title": "Song B", "url": "https://www.youtube.com/watch?v=b", "duration": 65,
-                   "requested_by_name": "Bob"}]}
+        "queue": [{"title": "[MV] Song B", "url": "https://www.youtube.com/watch?v=b", "duration": 65,
+                   "requested_by_name": "Bob"}],
+        "stats": {"total_plays": 3,
+                  "top_tracks": [{"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
+                                  "count": 2}],
+                  "by_requester": [{"requested_by": "1", "requested_by_name": "Alice",
+                                    "count": 3}],
+                  "recent": [{"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
+                              "requested_by_name": "Alice"}]}}
     adapter.music_skip = AsyncMock(return_value={"ok": True, "title": "Song A"})
     adapter.music_pause = MagicMock(return_value={"ok": True, "title": "Song A"})
     adapter.music_resume = MagicMock(return_value={"ok": True, "title": "Song A"})
@@ -1280,6 +1291,10 @@ def _make_panel_adapter(allowed=True):
         "ok": True, "sleep_remaining_seconds": None, "sleep_after_track": True})
     adapter.music_sleep_off = MagicMock(return_value={
         "ok": True, "sleep_remaining_seconds": None, "sleep_after_track": False})
+    adapter.music_autoplay = MagicMock(return_value={"ok": True, "autoplay_enabled": True})
+    adapter.music_preset = MagicMock(return_value={"ok": True, "audio_preset": "bass"})
+    adapter.music_lyrics = AsyncMock(return_value={
+        "ok": True, "title": "Song A", "lyrics": "la la la"})
     adapter.leave_voice_channel = AsyncMock()
     adapter.play_music_for_user = AsyncMock(return_value={
         "ok": True, "status": "playing", "added": 1, "title": "Song A", "position": 0})
@@ -1295,7 +1310,9 @@ def _make_panel_interaction():
         user=SimpleNamespace(id=1, display_name="User"),
         channel=SimpleNamespace(id=999, name="general"),
         message=SimpleNamespace(edit=AsyncMock()),
-        response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock()),
+        response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock(),
+                                 defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
     )
 
 
@@ -1331,14 +1348,68 @@ class TestMusicPanel:
         interaction.response.send_modal.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_volume_select_sets_volume(self, panel_mod):
+    async def test_volume_button_opens_modal_and_sets_volume(self, panel_mod):
         adapter = _make_panel_adapter()
         view = panel_mod.build_music_panel_view(adapter)
         interaction = _make_panel_interaction()
-        select = _panel_child(view, "music_panel:volume")
-        select._values = ["50"]
-        await select.callback(interaction)
-        assert adapter.music_set_volume.call_args.args[1] == 0.5
+        await _panel_child(view, "music_panel:volume").callback(interaction)
+        interaction.response.send_modal.assert_awaited_once()
+        modal_arg = interaction.response.send_modal.await_args.args[0]
+        assert isinstance(modal_arg, panel_mod.MusicVolumeModal)
+
+        modal = panel_mod.MusicVolumeModal(adapter, view)
+        modal.percent_input._value = "50"
+        interaction = _make_panel_interaction()
+        await modal.on_submit(interaction)
+        assert adapter.music_set_volume.call_args.args == (111, 0.5)
+        assert "50%" in interaction.response.send_message.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_sleep_button_opens_modal_and_sets_timer(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:sleep").callback(interaction)
+        interaction.response.send_modal.assert_awaited_once()
+        modal_arg = interaction.response.send_modal.await_args.args[0]
+        assert isinstance(modal_arg, panel_mod.MusicSleepModal)
+
+        modal = panel_mod.MusicSleepModal(adapter, view)
+        modal.value_input._value = "30"
+        interaction = _make_panel_interaction()
+        await modal.on_submit(interaction)
+        assert adapter.music_sleep_minutes.call_args.args == (111, 30.0)
+        assert "30:00" in interaction.response.send_message.await_args.args[0]
+
+        modal = panel_mod.MusicSleepModal(adapter, view)
+        modal.value_input._value = "track"
+        await modal.on_submit(_make_panel_interaction())
+        adapter.music_sleep_after_track.assert_called_once_with(111)
+
+    @pytest.mark.asyncio
+    async def test_autoplay_preset_lyrics_stats_buttons(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:autoplay").callback(interaction)
+        adapter.music_autoplay.assert_called_once_with(111, None)
+        assert "Autoplay on" in interaction.response.send_message.await_args.args[0]
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:preset").callback(interaction)
+        adapter.music_preset.assert_called_once_with(111, None)
+        assert "bass" in interaction.response.send_message.await_args.args[0]
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:lyrics").callback(interaction)
+        adapter.music_lyrics.assert_awaited_once_with(111)
+        interaction.response.defer.assert_awaited_once()
+        assert "la la la" in interaction.followup.send.await_args.args[0]
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:stats").callback(interaction)
+        assert "3 track play" in interaction.response.send_message.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_url_modal_submit_plays_for_user(self, panel_mod):
@@ -1413,22 +1484,65 @@ class TestMusicPanel:
         assert "[Song A](https://www.youtube.com/watch?v=a)" in embed.description
         assert "[Song B](https://www.youtube.com/watch?v=b)" in embed.description
         assert "(Official Video)" not in embed.description
+        assert "[MV]" not in embed.description and "\\[" not in embed.description
         assert embed.thumbnail.url == "https://i.ytimg.com/vi/a/hqdefault.jpg"
+
+    def test_modal_labels_fit_discord_limits(self, panel_mod):
+        # Regression: a >45-char TextInput label makes Discord reject the
+        # whole modal (400 Invalid Form Body), silently killing the button.
+        adapter = _make_panel_adapter()
+        for modal in (panel_mod.MusicUrlModal(adapter),
+                      panel_mod.MusicUrlModal(adapter, play_next=True),
+                      panel_mod.MusicSearchModal(adapter),
+                      panel_mod.MusicVolumeModal(adapter),
+                      panel_mod.MusicSleepModal(adapter)):
+            assert 1 <= len(modal.title) <= 45
+            for child in modal.children:
+                assert 1 <= len(child.label) <= 45
 
     def test_panel_rows_are_grouped(self, panel_mod):
         view = panel_mod.build_music_panel_view(_make_panel_adapter())
         rows = {c.custom_id: c.row for c in view.children}
         assert rows["music_panel:play"] == 0 and rows["music_panel:queue"] == 0
+        assert rows["music_panel:volume"] == 0
         assert rows["music_panel:back"] == 1 and rows["music_panel:skip"] == 1
-        assert rows["music_panel:seek_back10"] == 2
+        assert rows["music_panel:lyrics"] == 1
+        assert rows["music_panel:seek_back10"] == 2 and rows["music_panel:sleep"] == 2
         assert rows["music_panel:restart"] == 2 and rows["music_panel:undo"] == 2
-        assert rows["music_panel:loop"] == 3 and rows["music_panel:leave"] == 3
-        assert rows["music_panel:volume"] == 4
+        assert rows["music_panel:loop"] == 3 and rows["music_panel:preset"] == 3
+        assert rows["music_panel:autoplay"] == 3
+        assert rows["music_panel:stats"] == 4 and rows["music_panel:leave"] == 4
         first_row = [c.custom_id for c in view.children if c.row == 0]
         assert first_row == ["music_panel:play", "music_panel:search",
-                             "music_panel:next", "music_panel:queue"]
+                             "music_panel:next", "music_panel:queue",
+                             "music_panel:volume"]
         components = view.to_components()
-        assert [len(row["components"]) for row in components] == [4, 4, 4, 5, 1]
+        assert [len(row["components"]) for row in components] == [5, 5, 5, 4, 4]
+
+    def test_panel_controls_sync_with_state(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        view._sync_dynamic_controls(111)
+        assert _panel_child(view, "music_panel:pause").disabled is False
+        assert _panel_child(view, "music_panel:resume").disabled is True
+        assert _panel_child(view, "music_panel:skip").disabled is False
+        assert _panel_child(view, "music_panel:lyrics").disabled is False
+        autoplay = _panel_child(view, "music_panel:autoplay")
+        assert autoplay.style == panel_mod.discord.ButtonStyle.success
+        assert _panel_child(view, "music_panel:preset").label == "Bass"
+
+        adapter.music_status = lambda gid: {
+            "current": None, "paused": False, "volume": 0.5, "loop_mode": "off",
+            "last_skipped": None, "queue": [], "autoplay_enabled": False,
+            "audio_preset": "off", "stats": {}}
+        view._sync_dynamic_controls(111)
+        assert _panel_child(view, "music_panel:skip").disabled is True
+        assert _panel_child(view, "music_panel:pause").disabled is True
+        assert _panel_child(view, "music_panel:resume").disabled is True
+        assert _panel_child(view, "music_panel:sleep").disabled is True
+        autoplay = _panel_child(view, "music_panel:autoplay")
+        assert autoplay.style == panel_mod.discord.ButtonStyle.secondary
+        assert _panel_child(view, "music_panel:preset").label == "Preset"
 
     @pytest.mark.asyncio
     async def test_control_buttons(self, panel_mod):
