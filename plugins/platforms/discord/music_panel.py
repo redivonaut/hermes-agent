@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 _ERROR_CODES = {
     "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
     "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
-    "not_in_voice", "join_failed",
+    "not_in_voice", "join_failed", "invalid_position", "bad_loop_mode",
 }
 
 
@@ -39,6 +39,15 @@ def _fmt_duration(duration: Any) -> str:
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
 
+def _requester_suffix(track: dict) -> str:
+    name = (track.get("requested_by_name") or track.get("requester")
+            or track.get("requested_by"))
+    if not name:
+        return ""
+    safe = str(name).replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+    return t("gateway.music.requested_by", name=safe)
+
+
 def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[str]:
     snapshot = adapter.music_status(guild_id)
     current = snapshot.get("current")
@@ -49,6 +58,7 @@ def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[
         line = t("gateway.music.now_playing", title=current.get("title") or "?")
         if dur:
             line += f" ({dur})"
+        line += _requester_suffix(current)
         if snapshot.get("paused"):
             line += t("gateway.music.paused_suffix")
         lines.append(line)
@@ -57,9 +67,20 @@ def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[
     for i, track in enumerate(queue[:queue_limit], 1):
         dur = _fmt_duration(track.get("duration"))
         line = t("gateway.music.queue_line", position=i, title=track.get("title") or "?")
-        lines.append(f"{line} ({dur})" if dur else line)
+        if dur:
+            line += f" ({dur})"
+        line += _requester_suffix(track)
+        lines.append(line)
     if len(queue) > queue_limit:
         lines.append(t("gateway.music.more_tracks", count=len(queue) - queue_limit))
+    loop_mode = snapshot.get("loop_mode")
+    if loop_mode and loop_mode != "off":
+        lines.append(t("platform.discord.music_panel.loop_line", mode=loop_mode))
+    last_skipped = snapshot.get("last_skipped")
+    if last_skipped:
+        lines.append(t("platform.discord.music_panel.last_skipped_line",
+                       title=last_skipped.get("title") or "?",
+                       reason=error_text(last_skipped.get("error_code"))))
     volume = snapshot.get("volume", 0.9)
     lines.append(t("platform.discord.music_panel.volume_line",
                    percent=round(float(volume) * 100)))
@@ -104,18 +125,28 @@ class MusicPanelView(discord.ui.View):
     def remember_message(self, guild_id: int, message: discord.Message) -> None:
         self._last_messages[int(guild_id)] = message
 
-    async def _refresh(self, interaction: discord.Interaction) -> None:
-        guild_id = interaction.guild.id if interaction.guild else None
-        message = self._last_messages.get(guild_id) if guild_id is not None else None
-        if message is None:
-            message = interaction.message
-        if message is None:
-            return
+    async def _edit_panel_message(self, guild_id: int, message) -> None:
         try:
             await message.edit(
                 embed=build_music_panel_embed(self._adapter, guild_id), view=self)
         except discord.HTTPException:
             logger.debug("[Discord] music panel refresh edit failed", exc_info=True)
+
+    async def _refresh(self, interaction: discord.Interaction) -> None:
+        guild_id = interaction.guild.id if interaction.guild else None
+        message = self._last_messages.get(guild_id) if guild_id is not None else None
+        if message is None:
+            message = interaction.message
+        if message is None or guild_id is None:
+            return
+        await self._edit_panel_message(guild_id, message)
+
+    async def refresh_guild(self, guild_id: int) -> None:
+        """Re-render the remembered panel for a guild (track-change updates)."""
+        message = self._last_messages.get(int(guild_id))
+        if message is None:
+            return
+        await self._edit_panel_message(int(guild_id), message)
 
     async def _run(self, interaction: discord.Interaction, factory, ok_key: str) -> None:
         if not await _gate(self._adapter, interaction):
@@ -128,7 +159,7 @@ class MusicPanelView(discord.ui.View):
             result = {"ok": False, "error_code": "generic"}
         if result.get("ok"):
             fmt = {"title": result.get("title") or "?",
-                   "count": result.get("cleared", 0),
+                   "count": result.get("cleared", result.get("count", 0)),
                    "position": result.get("position", "?"),
                    "percent": round(float(result.get("volume", 0)) * 100) if "volume" in result else 0}
             await interaction.response.send_message(t(ok_key, **fmt), ephemeral=True)
@@ -186,6 +217,43 @@ class MusicPanelView(discord.ui.View):
         await interaction.response.send_message(
             t("platform.discord.music_panel.left"), ephemeral=True)
         await self._refresh(interaction)
+
+    @discord.ui.button(label="Loop", custom_id="music_panel:loop",
+                       emoji="🔁", style=discord.ButtonStyle.secondary)
+    async def loop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _gate(self._adapter, interaction):
+            return
+        guild_id = interaction.guild.id
+        try:
+            result = await _maybe_await(self._adapter.music_loop(guild_id))
+        except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
+            logger.debug("[Discord] music panel loop action failed", exc_info=True)
+            result = {"ok": False, "error_code": "generic"}
+        if result.get("ok"):
+            key = {"track": "gateway.music.loop_track", "queue": "gateway.music.loop_queue",
+                   "off": "gateway.music.loop_off"}.get(
+                       result.get("loop_mode"), "gateway.music.loop_off")
+            await interaction.response.send_message(t(key), ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                error_text(result.get("error_code")), ephemeral=True)
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="Shuffle", custom_id="music_panel:shuffle",
+                       emoji="🔀", style=discord.ButtonStyle.secondary)
+    async def shuffle_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._run(
+            interaction,
+            lambda gid: _maybe_await(self._adapter.music_shuffle(gid)),
+            "gateway.music.shuffled")
+
+    @discord.ui.button(label="Clear", custom_id="music_panel:clear",
+                       emoji="🧹", style=discord.ButtonStyle.secondary)
+    async def clear_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._run(
+            interaction,
+            lambda gid: _maybe_await(self._adapter.music_clear(gid)),
+            "gateway.music.cleared_queue")
 
     @discord.ui.select(placeholder="Volume", custom_id="music_panel:volume", options=[
         discord.SelectOption(label="25%", value="25"),

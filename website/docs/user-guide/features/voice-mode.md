@@ -449,7 +449,8 @@ Use these in the Discord text channel where the bot is present:
 /voice status    Show voice mode and connected channel
 /music <url>     Play a YouTube link in the voice channel (auto-joins yours)
 /music panel     Post the interactive music button panel
-/music skip|pause|resume|stop|queue|now|volume <0-100>|leave  Music controls
+/music skip|pause|resume|stop|queue|now|loop|shuffle|clear|volume <0-100>|leave  Music controls
+/music remove <n>  Remove queued track #n
 ```
 
 :::info
@@ -477,7 +478,7 @@ When the bot is in a voice channel:
 
 ### Music Playback (`/music`)
 
-`/music <youtube url>` plays YouTube audio into the same voice channel through the voice mixer — Hermes' spoken replies duck the music instead of cutting it off, and `/music skip|pause|resume|stop|queue|now|volume|leave` control the per-server queue (50 tracks; playlist links queue their first 25 videos). Playback counts as activity, so the inactivity timer won't disconnect the bot mid-track. Only YouTube links are accepted, and control is via the `/music` command (typed or Discord's `/` menu) — the agent has no music tool, so speaking requests in the channel won't drive playback. See [Music playback](../messaging/discord.md#music-playback) for setup.
+`/music <youtube url>` plays YouTube audio into the same voice channel through the voice mixer — Hermes' spoken replies duck the music instead of cutting it off, and `/music skip|pause|resume|stop|queue|now|loop|shuffle|remove <n>|clear|volume|leave` control the per-server queue (50 tracks; playlist links queue their first 25 videos). Playback is loudness-normalized, queue lines show who requested each track, music auto-pauses when the voice channel empties, and unloadable tracks are skipped with a notice instead of failing silently. Playback counts as activity, so the inactivity timer won't disconnect the bot mid-track. Only YouTube links are accepted, and control is via the `/music` command (typed or Discord's `/` menu) — the agent has no music tool, so speaking requests in the channel won't drive playback. See [Music playback](../messaging/discord.md#music-playback) for setup.
 
 ### Echo Prevention
 

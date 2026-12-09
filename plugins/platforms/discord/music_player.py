@@ -13,6 +13,7 @@ Only YouTube URLs are accepted — no local files, no search queries.
 import asyncio
 import contextlib
 import logging
+import random
 import subprocess
 import time
 from collections import deque
@@ -28,6 +29,14 @@ _YOUTUBE_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
     "youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com",
 }
+LOOP_MODES = ("off", "track", "queue")
+_LOOP_ALIASES = {
+    "off": "off", "none": "off", "false": "off", "0": "off",
+    "track": "track", "single": "track", "one": "track", "1": "track",
+    "queue": "queue", "all": "queue", "2": "queue",
+}
+# Normalize YouTube's wildly varying loudness to one target (-16 LUFS, -1.5 dBTP).
+LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
 
 
 class MusicPlaybackError(Exception):
@@ -188,6 +197,15 @@ def _ffmpeg_executable() -> str:
     return resolve_ffmpeg_executable()
 
 
+def build_ffmpeg_argv(ffmpeg: str, stream_url: str) -> list[str]:
+    """Producer argv: decode ``stream_url`` to 48 kHz stereo PCM on stdout,
+    loudness-normalized so quiet and mastered-loud uploads sit at one level."""
+    return [ffmpeg, "-loglevel", "error",
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+            "-i", stream_url, "-vn", "-af", LOUDNORM_FILTER,
+            "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"]
+
+
 class MusicPlayer:
     """Queue + supervisor for one guild; feeds the guild mixer's music child."""
 
@@ -203,7 +221,10 @@ class MusicPlayer:
         self._advance: Optional[asyncio.Event] = None
         self._lock = asyncio.Lock()
         self._stop_requested = False
+        self._skip_requested = False
         self._last_error_code: Optional[str] = None
+        self.loop_mode = "off"
+        self._last_skipped: Optional[dict[str, Any]] = None
 
     # -- adapter seams -----------------------------------------------------
 
@@ -218,6 +239,18 @@ class MusicPlayer:
                 fn(self.guild_id)
             except Exception:  # health: allow BLE001 -- best-effort timeout hook must never kill the playback supervisor
                 logger.debug("music %s hook failed (guild=%s)", name, self.guild_id)
+
+    def _notify_state_change(self, event: str, track: Optional[Track] = None, *,
+                             error_code: Optional[str] = None) -> None:
+        """Tell the adapter the queue/playback state changed (panel refresh,
+        skipped-track notices live there). Best-effort: never kill playback."""
+        fn = getattr(self._adapter, "_on_music_state_change", None)
+        if not callable(fn):
+            return
+        try:
+            fn(self.guild_id, event, track.to_dict() if track else None, error_code)
+        except Exception:  # health: allow BLE001 -- state-change hook is cosmetic; supervisor continues
+            logger.debug("music state-change hook failed (guild=%s)", self.guild_id)
 
     # -- queue operations --------------------------------------------------
 
@@ -241,7 +274,9 @@ class MusicPlayer:
             self._queue.extend(tracks)
             if was_idle:
                 self._stop_requested = False
+                self._last_skipped = None
                 self._supervisor = asyncio.ensure_future(self._run())
+        self._notify_state_change("queue_changed", tracks[0])
         status = "queued" if self.current is not None or not was_idle else "playing"
         position = 0 if status == "playing" else len(self._queue) - len(tracks) + 1
         return {"ok": True, "status": status, "added": len(tracks),
@@ -252,6 +287,7 @@ class MusicPlayer:
         if self.current is None:
             raise MusicPlaybackError("nothing_playing")
         title = self.current.title
+        self._skip_requested = True
         self._signal_advance()
         self._terminate_proc()
         return {"ok": True, "title": title}
@@ -266,6 +302,7 @@ class MusicPlayer:
             raise MusicPlaybackError("no_mixer")
         self.paused = True
         mixer.set_music_paused(True)
+        self._notify_state_change("paused", self.current)
         return {"ok": True, "title": self.current.title}
 
     def resume(self) -> dict[str, Any]:
@@ -278,6 +315,7 @@ class MusicPlayer:
             raise MusicPlaybackError("no_mixer")
         self.paused = False
         mixer.set_music_paused(False)
+        self._notify_state_change("resumed", self.current)
         return {"ok": True, "title": self.current.title}
 
     async def stop(self) -> dict[str, Any]:
@@ -285,6 +323,8 @@ class MusicPlayer:
             cleared = len(self._queue) + (1 if self.current else 0)
             self._queue.clear()
             self._stop_requested = True
+            self._skip_requested = True
+            self._last_skipped = None
         self._signal_advance()
         self._terminate_proc()
         task = self._supervisor
@@ -292,6 +332,7 @@ class MusicPlayer:
             await asyncio.gather(task, return_exceptions=True)
         self._stop_requested = False
         self.paused = False
+        self._notify_state_change("queue_changed", None)
         return {"ok": True, "cleared": cleared}
 
     async def close(self) -> None:
@@ -308,12 +349,63 @@ class MusicPlayer:
         mixer = self._mixer()
         if mixer is not None:
             mixer.set_music_gain(self.volume)
+        self._notify_state_change("queue_changed", self.current)
         return {"ok": True, "volume": self.volume}
+
+    def set_loop(self, mode: Optional[str] = None) -> dict[str, Any]:
+        """Cycle (no arg: off -> track -> queue -> off) or set the loop mode.
+
+        Loop only applies to tracks that end naturally: a user skip or a
+        load failure always advances, so a broken track can't spin forever.
+        """
+        if mode is None:
+            nxt = LOOP_MODES.index(self.loop_mode) + 1 if self.loop_mode in LOOP_MODES else 0
+            self.loop_mode = LOOP_MODES[nxt % len(LOOP_MODES)]
+        else:
+            normalized = _LOOP_ALIASES.get(str(mode).strip().lower())
+            if normalized is None:
+                raise MusicPlaybackError("bad_loop_mode")
+            self.loop_mode = normalized
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "loop_mode": self.loop_mode,
+                "title": self.current.title if self.current else None}
+
+    def shuffle(self) -> dict[str, Any]:
+        """Shuffle the queued tracks (the current track keeps playing)."""
+        tracks = list(self._queue)
+        random.shuffle(tracks)
+        self._queue.clear()
+        self._queue.extend(tracks)
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "count": len(self._queue)}
+
+    def remove(self, position: int) -> dict[str, Any]:
+        """Remove the 1-based queued track at ``position`` (current excluded)."""
+        try:
+            pos = int(position)
+        except (TypeError, ValueError):
+            raise MusicPlaybackError("invalid_position") from None
+        if pos < 1 or pos > len(self._queue):
+            raise MusicPlaybackError("invalid_position")
+        track = self._queue[pos - 1]
+        del self._queue[pos - 1]
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "title": track.title, "position": pos,
+                "track": track.to_dict()}
+
+    def clear_queue(self) -> dict[str, Any]:
+        """Clear queued tracks only; the current track keeps playing."""
+        cleared = len(self._queue)
+        self._queue.clear()
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "cleared": cleared}
 
     def snapshot(self) -> dict[str, Any]:
         return {"current": self.current.to_dict() if self.current else None,
                 "paused": self.paused, "volume": self.volume,
                 "queue": [t.to_dict() for t in self._queue],
+                "loop_mode": self.loop_mode,
+                "last_skipped": dict(self._last_skipped) if self._last_skipped else None,
                 "last_error_code": self._last_error_code}
 
     # -- supervisor ---------------------------------------------------------
@@ -330,17 +422,44 @@ class MusicPlayer:
             except (OSError, ValueError):
                 logger.debug("music ffmpeg terminate failed (guild=%s)", self.guild_id)
 
+    def _record_skipped(self, track: Track, code: str) -> None:
+        """Remember a track that couldn't start so the panel/chat can say so
+        instead of the queue silently shortening."""
+        self._last_error_code = code
+        self._last_skipped = {"title": track.title, "url": track.url,
+                              "duration": track.duration,
+                              "requested_by": track.requested_by, "error_code": code}
+        logger.debug("music track skipped code=%s (guild=%s)", code, self.guild_id)
+
     async def _run(self) -> None:
+        cancelled = False
         try:
             while True:
                 async with self._lock:
                     if self._stop_requested or not self._queue:
                         break
                     self.current = self._queue.popleft()
-                self._advance = asyncio.Event()
-                await self._play_current()
-                self.current = None
+                    self._skip_requested = False
+                    self._advance = asyncio.Event()
+                track = self.current
+                outcome = await self._play_current()
+                async with self._lock:
+                    # Loop only on a natural end: skips and load failures always
+                    # advance, whatever the loop mode.
+                    if (outcome == "ended" and track is not None
+                            and not self._stop_requested and not self._skip_requested):
+                        if self.loop_mode == "track":
+                            self._queue.appendleft(track)
+                        elif self.loop_mode == "queue":
+                            self._queue.append(track)
+                    self.current = None
+                if outcome == "error":
+                    self._notify_state_change(
+                        "track_skipped", track, error_code=self._last_error_code)
+                else:
+                    self._notify_state_change("track_ended", track)
         except asyncio.CancelledError:
+            cancelled = True
             self._terminate_proc()
             mixer = self._mixer()
             if mixer is not None:
@@ -353,34 +472,33 @@ class MusicPlayer:
             self._supervisor = None
             if not self._queue:
                 self.paused = False
+            if not cancelled:
+                self._notify_state_change("queue_changed", None)
 
-    async def _play_current(self) -> None:
+    async def _play_current(self) -> str:
+        """Play ``self.current``; return "ended", "skipped", or "error"."""
         track = self.current
         assert track is not None
         try:
             stream_url = await asyncio.to_thread(resolve_stream_url, track.url)
         except MusicPlaybackError as e:
-            self._last_error_code = e.code
-            logger.debug("music stream resolve failed code=%s (guild=%s)", e.code, self.guild_id)
-            return
+            self._record_skipped(track, e.code)
+            return "error"
         mixer = self._mixer()
         if mixer is None:
-            self._last_error_code = "no_mixer"
-            return
+            self._record_skipped(track, "no_mixer")
+            return "error"
         try:
             ffmpeg = _ffmpeg_executable()
             proc = await asyncio.to_thread(
                 subprocess.Popen,
-                [ffmpeg, "-loglevel", "error",
-                 "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                 "-i", stream_url, "-vn",
-                 "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"],
+                build_ffmpeg_argv(ffmpeg, stream_url),
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
         except (OSError, MusicPlaybackError) as e:
-            self._last_error_code = "ffmpeg_missing"
             logger.debug("music ffmpeg start failed (guild=%s): %s", self.guild_id, type(e).__name__)
-            return
+            self._record_skipped(track, "ffmpeg_missing")
+            return "error"
         assert proc.stdout is not None
         self._proc = proc
         self._last_error_code = None
@@ -388,7 +506,9 @@ class MusicPlayer:
         mixer.set_music_gain(self.volume)
         mixer.set_music_paused(self.paused)
         self._adapter_hook("_cancel_voice_timeout")
+        self._notify_state_change("track_started", track)
         last_reset = time.monotonic()
+        outcome = "ended"
         try:
             advance = self._advance
             while advance is None or not advance.is_set():
@@ -399,11 +519,14 @@ class MusicPlayer:
                     self._adapter_hook("_reset_voice_timeout")
                     last_reset = now
                 await asyncio.sleep(0.25)
+            if self._skip_requested or (advance is not None and advance.is_set()):
+                outcome = "skipped"
         finally:
             mixer.clear_music()
             await self._wait_proc(proc)
             if self._proc is proc:
                 self._proc = None
+        return outcome
 
     @staticmethod
     async def _wait_proc(proc: subprocess.Popen) -> None:

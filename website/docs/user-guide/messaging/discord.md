@@ -889,6 +889,10 @@ Notes:
 /music stop             Stop playback and clear the queue (bot stays in the VC)
 /music queue            Show the current track and what's queued
 /music now              Show the current track
+/music loop [track|queue|off]  Loop the current track or the whole queue (no argument cycles)
+/music shuffle          Shuffle the queued tracks
+/music remove <n>       Remove queued track #n (1-based queue positions)
+/music clear            Clear queued tracks, keep the current track playing
 /music volume <0-100>   Set playback volume for this server
 /music leave            Stop playback and disconnect from the VC
 /music panel            Post an interactive button panel (Play a link opens a URL modal)
@@ -900,7 +904,8 @@ Notes:
 - Setup: the bot needs **Connect + Speak** (see [Voice Mode](../features/voice-mode.md#1-discord-bot-permissions)) and `ffmpeg`; `yt-dlp` ships in the `discord` extra and lazy-installs on first use (`hermes pm install --extra discord`).
 - `/music` installs the voice mixer on the live connection if `voice_fx` never did, so music works without enabling the ambient bed/acks. Playback counts as activity for the inactivity timer.
 - Control is via the `/music` command only — there is no agent music tool, so spoken requests in the channel ("Hermes, skip this") are transcribed for the agent but don't drive playback. Use headphones: with room speakers, the bot's mic feed can pick up the music itself.
-- `/music panel` posts a persistent button panel (Play a link / Skip / Pause / Resume / Stop / Queue / Leave + volume dropdown); button clicks are gated to the same allowlist as slash commands, results are ephemeral, and the panel embed re-renders the now-playing state after each action. Panels keep working across gateway restarts.
+- `/music panel` posts a persistent button panel (Play a link / Skip / Pause / Resume / Stop / Queue / Leave / Loop / Shuffle / Clear + volume dropdown); button clicks are gated to the same allowlist as slash commands, results are ephemeral, and the panel embed re-renders the now-playing state after each action and whenever a track starts or ends. Panels keep working across gateway restarts. (`remove` is slash-only.)
+- Queue lines show who requested each track. Playback is loudness-normalized (ffmpeg `loudnorm`, −16 LUFS) so quiet and loud uploads sit at one level. If the last human leaves the voice channel, music auto-pauses (it does not auto-resume — press Resume when you are back). A queued track that can't be loaded is skipped and announced in the bound text channel; the panel and `/music queue` keep a "last skipped" line. Loop applies only to tracks that finish naturally — skipping, or a load failure, always advances.
 
 ## Forum Channels
 

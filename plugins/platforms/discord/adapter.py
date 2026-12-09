@@ -180,6 +180,10 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
         ("platform.discord.command.music.choice_stop", "stop"),
         ("platform.discord.command.music.choice_queue", "queue"),
         ("platform.discord.command.music.choice_now", "now"),
+        ("platform.discord.command.music.choice_loop", "loop"),
+        ("platform.discord.command.music.choice_shuffle", "shuffle"),
+        ("platform.discord.command.music.choice_remove", "remove"),
+        ("platform.discord.command.music.choice_clear", "clear"),
         ("platform.discord.command.music.choice_volume", "volume"),
         ("platform.discord.command.music.choice_leave", "leave"))),
       ("url", str, "", "platform.discord.command.music.arg_url", None)),
@@ -1584,13 +1588,19 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     # state so it never decodes against a stale session.
                     vc = adapter_self._voice_clients.get(guild_id)
                     receiver = adapter_self._voice_receivers.get(guild_id)
+                    bot_channel = getattr(vc, "channel", None) if vc is not None else None
                     if vc is not None and receiver is not None:
-                        bot_channel = getattr(vc, "channel", None)
                         if bot_channel is not None and (
                             before.channel == bot_channel
                             or after.channel == bot_channel
                         ):
                             receiver.refresh_credentials("membership change")
+                    # Last human out of the bot's channel: pause music instead
+                    # of playing (and advancing the track) to an empty room.
+                    if bot_channel is not None and (
+                        before.channel == bot_channel or after.channel == bot_channel
+                    ):
+                        adapter_self._pause_music_if_voice_empty(guild_id)
 
             # Register slash commands
             if self._slash_commands:
@@ -3823,11 +3833,126 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             cfg = getattr(self, "_voice_fx_cfg", {}) or {}
             return {"current": None, "paused": False,
                     "volume": float(cfg.get("music_gain", 0.9)), "queue": [],
+                    "loop_mode": "off", "last_skipped": None,
                     "last_error_code": None}
-        return player.snapshot()
+        snapshot = player.snapshot()
+        for track in [snapshot.get("current"), *(snapshot.get("queue") or [])]:
+            if track and track.get("requested_by"):
+                track["requested_by_name"] = self._music_requester_name(
+                    guild_id, track.get("requested_by"))
+        return snapshot
 
     def music_set_volume(self, guild_id: int, volume: float) -> dict[str, Any]:
         return self._music_player_for(guild_id).set_volume(volume)
+
+    def music_loop(self, guild_id: int, mode: Optional[str] = None) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).set_loop(mode)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_shuffle(self, guild_id: int) -> dict[str, Any]:
+        return self._music_player_for(guild_id).shuffle()
+
+    def music_remove(self, guild_id: int, position: int) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).remove(position)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_clear(self, guild_id: int) -> dict[str, Any]:
+        return self._music_player_for(guild_id).clear_queue()
+
+    def _music_requester_name(self, guild_id: int, requested_by: Any) -> Optional[str]:
+        """Display name for a track's requester id, from the guild/member cache."""
+        if not requested_by:
+            return None
+        text = str(requested_by)
+        if text.isdigit():
+            client = getattr(self, "_client", None)
+            try:
+                uid = int(text)
+                guild = client.get_guild(guild_id) if client is not None else None
+                member = guild.get_member(uid) if guild is not None else None
+                name = getattr(member, "display_name", None) if member is not None else None
+                if not name and client is not None:
+                    user = client.get_user(uid)
+                    name = getattr(user, "display_name", None) if user is not None else None
+            except Exception:  # health: allow BLE001 -- name resolution is cosmetic cache access
+                logger.debug("[Discord] music requester name lookup failed", exc_info=True)
+                name = None
+            return name or "someone"
+        return text
+
+    def _pause_music_if_voice_empty(self, guild_id: int) -> None:
+        """Pause playback when no human remains in the bot's voice channel.
+
+        No auto-resume: whoever rejoins can press Resume (or /music resume).
+        """
+        players = getattr(self, "_music_players", {}) or {}
+        player = players.get(guild_id)
+        if player is None or player.current is None or player.paused:
+            return
+        vc = (getattr(self, "_voice_clients", {}) or {}).get(guild_id)
+        channel = getattr(vc, "channel", None) if vc is not None else None
+        members = getattr(channel, "members", None) if channel is not None else None
+        if members is None:
+            return
+        try:
+            has_human = any(not getattr(m, "bot", False) for m in members)
+        except Exception:  # health: allow BLE001 -- membership shape is cache-dependent; never break voice handling
+            logger.debug("[Discord] music empty-channel check failed (guild=%d)", guild_id)
+            return
+        if has_human:
+            return
+        try:
+            player.pause()
+            logger.debug("[Discord] music auto-paused: voice channel empty (guild=%d)", guild_id)
+        except Exception:  # health: allow BLE001 -- auto-pause is best-effort
+            logger.debug("[Discord] music auto-pause failed (guild=%d)", guild_id)
+
+    def _on_music_state_change(self, guild_id: int, event: str = "", track=None,
+                               error_code: Optional[str] = None) -> None:
+        """MusicPlayer hook: schedule a panel refresh (and a skipped-track
+        notice in the bound text channel) without blocking playback."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        tasks = getattr(self, "_music_refresh_tasks", None)
+        if tasks is None:
+            tasks = self._music_refresh_tasks = {}
+        previous = tasks.get(guild_id)
+        if previous is not None and not previous.done():
+            previous.cancel()
+        tasks[guild_id] = loop.create_task(
+            self._music_state_changed(guild_id, event, track, error_code))
+
+    async def _music_state_changed(self, guild_id: int, event: str, track, error_code) -> None:
+        view = getattr(self, "_music_panel_view_obj", None)
+        refresh = getattr(view, "refresh_guild", None) if view is not None else None
+        if callable(refresh):
+            try:
+                await refresh(guild_id)
+            except Exception:  # health: allow BLE001 -- panel refresh is cosmetic
+                logger.debug("[Discord] music panel auto-refresh failed", exc_info=True)
+        if event != "track_skipped" or not track:
+            return
+        text_ch_id = (getattr(self, "_voice_text_channels", {}) or {}).get(guild_id)
+        if not text_ch_id or not getattr(self, "_client", None):
+            return
+        channel = self._client.get_channel(int(text_ch_id))
+        if channel is None:
+            try:
+                channel = await self._client.fetch_channel(int(text_ch_id))
+            except Exception:  # health: allow BLE001 -- skipped-track notice is best-effort
+                logger.debug("[Discord] music skipped-notice channel fetch failed", exc_info=True)
+                return
+        title = str(track.get("title") or "?").replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+        try:
+            await channel.send(t("gateway.music.skipped_notice", title=title))
+        except Exception:  # health: allow BLE001 -- skipped-track notice is best-effort
+            logger.debug("[Discord] music skipped-track notice failed", exc_info=True)
 
     def _music_panel_view(self):
         view = getattr(self, "_music_panel_view_obj", None)

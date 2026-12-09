@@ -178,6 +178,10 @@ class _FakeAdapter:
         self._voice_clients = {}
         self.reset_timeouts = MagicMock()
         self.cancel_timeouts = MagicMock()
+        self.music_events = []
+
+    def _on_music_state_change(self, guild_id, event="", track=None, error_code=None):
+        self.music_events.append((event, track, error_code))
 
     def _reset_voice_timeout(self, guild_id):
         self.reset_timeouts(guild_id)
@@ -245,7 +249,8 @@ class TestMusicPlayer:
         result = await player.stop()
         assert result["cleared"] == 1
         assert player.snapshot() == {"current": None, "paused": False, "volume": player.volume,
-                                     "queue": [], "last_error_code": None}
+                                     "queue": [], "loop_mode": "off", "last_skipped": None,
+                                     "last_error_code": None}
 
     @pytest.mark.asyncio
     async def test_enqueue_rejects_non_youtube(self, fake_player_env):
@@ -253,6 +258,105 @@ class TestMusicPlayer:
         with pytest.raises(mp.MusicPlaybackError) as exc:
             await player.enqueue("https://vimeo.com/123")
         assert exc.value.code == "not_youtube"
+
+    def test_ffmpeg_argv_normalizes_loudness(self):
+        argv = mp.build_ffmpeg_argv("ffmpeg", "https://stream.example/x")
+        assert mp.LOUDNORM_FILTER in argv
+        assert "loudnorm" in mp.LOUDNORM_FILTER
+        assert argv[argv.index("-af") + 1] == mp.LOUDNORM_FILTER
+        assert argv[-1] == "pipe:1"
+
+    @pytest.mark.asyncio
+    async def test_loop_track_replays_then_skip_advances(self, fake_player_env):
+        player, adapter = fake_player_env
+        mixer = adapter._voice_mixers[111]
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await player.enqueue("https://www.youtube.com/watch?v=bbb")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        assert player.set_loop("track")["loop_mode"] == "track"
+        await _pump_until(lambda: len(_FakeProc.instances) >= 2, mixer, "track loop replay")
+        assert player.current is not None and player.current.title == "Song aaa"
+        await player.skip()
+        await async_wait_until(lambda: player.current and player.current.title == "Song bbb",
+                               what="skip overrides track loop")
+        await player.stop()
+
+    @pytest.mark.asyncio
+    async def test_loop_queue_rotates_and_skip_discards(self, fake_player_env):
+        player, adapter = fake_player_env
+        mixer = adapter._voice_mixers[111]
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await player.enqueue("https://www.youtube.com/watch?v=bbb")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        player.set_loop("queue")
+        await _pump_until(lambda: player.current and player.current.title == "Song bbb",
+                          mixer, "queue loop advances to bbb")
+        await _pump_until(lambda: player.current and player.current.title == "Song aaa",
+                          mixer, "queue loop rotates back to aaa")
+        await player.skip()
+        await async_wait_until(lambda: player.current and player.current.title == "Song bbb",
+                               what="skip discards aaa instead of requeuing it")
+        assert player.snapshot()["queue"] == []
+        await player.stop()
+
+    @pytest.mark.asyncio
+    async def test_loop_cycle_and_bad_mode(self, fake_player_env):
+        player, _adapter = fake_player_env
+        assert player.set_loop()["loop_mode"] == "track"
+        assert player.set_loop()["loop_mode"] == "queue"
+        assert player.set_loop()["loop_mode"] == "off"
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            player.set_loop("bogus")
+        assert exc.value.code == "bad_loop_mode"
+
+    @pytest.mark.asyncio
+    async def test_shuffle_remove_clear(self, fake_player_env, monkeypatch):
+        player, _adapter = fake_player_env
+        monkeypatch.setattr(mp.random, "shuffle", lambda lst: lst.reverse())
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        for vid in ("bbb", "ccc", "ddd"):
+            await player.enqueue(f"https://www.youtube.com/watch?v={vid}")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        assert player.shuffle()["count"] == 3
+        assert [t["title"] for t in player.snapshot()["queue"]] == ["Song ddd", "Song ccc", "Song bbb"]
+        removed = player.remove(2)
+        assert removed["title"] == "Song ccc" and removed["position"] == 2
+        assert [t["title"] for t in player.snapshot()["queue"]] == ["Song ddd", "Song bbb"]
+        for bad in (0, 99):
+            with pytest.raises(mp.MusicPlaybackError) as exc:
+                player.remove(bad)
+            assert exc.value.code == "invalid_position"
+        assert player.clear_queue()["cleared"] == 2
+        assert player.snapshot()["queue"] == []
+        assert player.current is not None and player.current.title == "Song aaa"
+        await player.stop()
+
+    @pytest.mark.asyncio
+    async def test_unloadable_track_is_skipped_and_recorded(self, fake_player_env, monkeypatch):
+        player, adapter = fake_player_env
+        def _resolve(url):
+            if url.endswith("=bad"):
+                raise mp.MusicPlaybackError("extract_failed")
+            return "fake-stream"
+        monkeypatch.setattr(mp, "resolve_stream_url", _resolve)
+        await player.enqueue("https://www.youtube.com/watch?v=bad")
+        await player.enqueue("https://www.youtube.com/watch?v=good")
+        await async_wait_until(lambda: player.current and player.current.title == "Song good",
+                               what="good track after bad one is skipped")
+        last_skipped = player.snapshot()["last_skipped"]
+        assert last_skipped["title"] == "Song bad"
+        assert last_skipped["error_code"] == "extract_failed"
+        assert any(event == "track_skipped" and (track or {}).get("title") == "Song bad"
+                   and code == "extract_failed"
+                   for event, track, code in adapter.music_events)
+        await async_wait_until(
+            lambda: any(event == "track_started" and (track or {}).get("title") == "Song good"
+                        for event, track, _code in adapter.music_events),
+            what="track_started notification for good track")
+        await player.stop()
 
 
 # =====================================================================
@@ -341,11 +445,15 @@ def _make_music_adapter():
     adapter.music_stop = AsyncMock(return_value={"ok": True, "cleared": 2})
     adapter.music_status = MagicMock(return_value={
         "current": {"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
-                    "duration": 187},
-        "paused": False, "volume": 0.9,
+                    "duration": 187, "requested_by_name": "Alice"},
+        "paused": False, "volume": 0.9, "loop_mode": "track", "last_skipped": None,
         "queue": [{"title": "Song B", "url": "https://www.youtube.com/watch?v=b",
-                   "duration": 65}]})
+                   "duration": 65, "requested_by_name": "Bob"}]})
     adapter.music_set_volume = MagicMock(return_value={"ok": True, "volume": 0.5})
+    adapter.music_loop = MagicMock(return_value={"ok": True, "loop_mode": "track"})
+    adapter.music_shuffle = MagicMock(return_value={"ok": True, "count": 3})
+    adapter.music_remove = MagicMock(return_value={"ok": True, "title": "Song B", "position": 1})
+    adapter.music_clear = MagicMock(return_value={"ok": True, "cleared": 2})
     return adapter
 
 
@@ -395,6 +503,47 @@ class TestMusicCommand:
         self._wire(runner, event, adapter)
         assert "50%" in await runner._handle_music_command(event)
         assert adapter.music_set_volume.call_args.args[1] == 0.5
+
+    @pytest.mark.asyncio
+    async def test_loop_shuffle_remove_clear_and_requesters(self, runner):
+        adapter = _make_music_adapter()
+        event = _make_music_event("/music loop track")
+        self._wire(runner, event, adapter)
+        result = await runner._handle_music_command(event)
+        assert "Looping the current track" in result
+        assert adapter.music_loop.call_args.args == (111, "track")
+
+        event = _make_music_event("/music loop")
+        result = await runner._handle_music_command(event)
+        assert "Looping" in result
+        assert adapter.music_loop.call_args.args == (111, None)
+
+        event = _make_music_event("/music shuffle")
+        result = await runner._handle_music_command(event)
+        assert "Shuffled 3" in result
+
+        event = _make_music_event("/music remove 1")
+        result = await runner._handle_music_command(event)
+        assert "Removed #1" in result and "Song B" in result
+        assert adapter.music_remove.call_args.args == (111, 1)
+
+        event = _make_music_event("/music remove bogus")
+        result = await runner._handle_music_command(event)
+        assert "queue position" in result.lower()
+
+        event = _make_music_event("/music clear")
+        result = await runner._handle_music_command(event)
+        assert "Cleared 2" in result
+
+        event = _make_music_event("/music queue")
+        result = await runner._handle_music_command(event)
+        assert "requested by Bob" in result
+        assert "Loop: track" in result
+
+        adapter.music_loop = MagicMock(return_value={"ok": False, "error_code": "bad_loop_mode"})
+        event = _make_music_event("/music loop bogus")
+        result = await runner._handle_music_command(event)
+        assert "Loop mode must be" in result
 
     @pytest.mark.asyncio
     async def test_unknown_verb_shows_usage(self, runner):
@@ -487,14 +636,19 @@ def _make_panel_adapter(allowed=True):
     adapter = SimpleNamespace()
     adapter._is_allowed_user = lambda uid, guild=None, is_dm=False: allowed
     adapter.music_status = lambda gid: {
-        "current": {"title": "Song A", "url": "https://www.youtube.com/watch?v=a", "duration": 187},
-        "paused": False, "volume": 0.9,
-        "queue": [{"title": "Song B", "url": "https://www.youtube.com/watch?v=b", "duration": 65}]}
+        "current": {"title": "Song A", "url": "https://www.youtube.com/watch?v=a", "duration": 187,
+                    "requested_by_name": "Alice"},
+        "paused": False, "volume": 0.9, "loop_mode": "off", "last_skipped": None,
+        "queue": [{"title": "Song B", "url": "https://www.youtube.com/watch?v=b", "duration": 65,
+                   "requested_by_name": "Bob"}]}
     adapter.music_skip = AsyncMock(return_value={"ok": True, "title": "Song A"})
     adapter.music_pause = MagicMock(return_value={"ok": True, "title": "Song A"})
     adapter.music_resume = MagicMock(return_value={"ok": True, "title": "Song A"})
     adapter.music_stop = AsyncMock(return_value={"ok": True, "cleared": 2})
     adapter.music_set_volume = MagicMock(return_value={"ok": True, "volume": 0.5})
+    adapter.music_loop = MagicMock(return_value={"ok": True, "loop_mode": "track"})
+    adapter.music_shuffle = MagicMock(return_value={"ok": True, "count": 2})
+    adapter.music_clear = MagicMock(return_value={"ok": True, "cleared": 2})
     adapter.leave_voice_channel = AsyncMock()
     adapter.play_music_for_user = AsyncMock(return_value={
         "ok": True, "status": "playing", "added": 1, "title": "Song A", "position": 0})
@@ -568,6 +722,47 @@ class TestMusicPanel:
         embed = panel_mod.build_music_panel_embed(_make_panel_adapter(), 111)
         assert "Song A" in embed.description
         assert "Song B" in embed.description
+        assert "requested by Alice" in embed.description
+        assert "requested by Bob" in embed.description
+
+    @pytest.mark.asyncio
+    async def test_loop_shuffle_clear_buttons(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:loop").callback(interaction)
+        adapter.music_loop.assert_called_once_with(111)
+        assert "Looping" in interaction.response.send_message.await_args.args[0]
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:shuffle").callback(interaction)
+        adapter.music_shuffle.assert_called_once_with(111)
+        assert "Shuffled 2" in interaction.response.send_message.await_args.args[0]
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:clear").callback(interaction)
+        adapter.music_clear.assert_called_once_with(111)
+        assert "Cleared 2" in interaction.response.send_message.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_refresh_guild_edits_remembered_panel(self, panel_mod):
+        adapter = _make_panel_adapter()
+        adapter.music_status = lambda gid: {
+            "current": {"title": "Song C", "url": "https://www.youtube.com/watch?v=c",
+                        "duration": 10, "requested_by_name": "Carol"},
+            "paused": False, "volume": 0.5, "loop_mode": "queue",
+            "last_skipped": {"title": "Song Bad", "error_code": "extract_failed"},
+            "queue": []}
+        view = panel_mod.build_music_panel_view(adapter)
+        message = SimpleNamespace(edit=AsyncMock())
+        view.remember_message(111, message)
+        await view.refresh_guild(111)
+        message.edit.assert_awaited_once()
+        description = message.edit.await_args.kwargs["embed"].description
+        assert "Song C" in description
+        assert "requested by Carol" in description
+        assert "Loop: queue" in description
+        assert "Last skipped" in description and "Song Bad" in description
 
 
 class TestPlayMusicForUser:
@@ -604,3 +799,54 @@ class TestPlayMusicForUser:
         assert join_kwargs["text_channel_id"] == 999
         assert join_kwargs["source"] == {"chat_id": "999"}
         adapter.play_music_youtube.assert_awaited_once()
+
+
+class TestMusicAdapterTier1:
+    def _make_adapter(self, player, *, members):
+        from plugins.platforms.discord.adapter import DiscordAdapter
+        from gateway.config import Platform, PlatformConfig
+        config = PlatformConfig(enabled=True, extra={})
+        config.token = "fake-token"
+        adapter = object.__new__(DiscordAdapter)
+        adapter.platform = Platform.DISCORD
+        adapter.config = config
+        guild = MagicMock()
+        guild.get_member.return_value = SimpleNamespace(display_name="Alice")
+        adapter._client = MagicMock()
+        adapter._client.get_guild.return_value = guild
+        adapter._voice_mixers = {}
+        adapter._music_players = {111: player}
+        adapter._voice_clients = {111: SimpleNamespace(
+            channel=SimpleNamespace(members=members))}
+        adapter._voice_fx_cfg = {}
+        return adapter
+
+    def test_status_enriches_requester_name(self):
+        player = SimpleNamespace(snapshot=lambda: {
+            "current": {"title": "Song A", "requested_by": "42"},
+            "paused": False, "volume": 0.9, "loop_mode": "off", "last_skipped": None,
+            "queue": [{"title": "Song B", "requested_by": "42"}],
+            "last_error_code": None})
+        adapter = self._make_adapter(player, members=[])
+        snapshot = adapter.music_status(111)
+        assert snapshot["current"]["requested_by_name"] == "Alice"
+        assert snapshot["queue"][0]["requested_by_name"] == "Alice"
+
+    def test_auto_pause_when_channel_has_no_humans(self):
+        mixer = MagicMock()
+        player_adapter = SimpleNamespace(_voice_mixers={111: mixer})
+        player = mp.MusicPlayer(player_adapter, 111)
+        player.current = mp.Track(title="Song A", url="https://www.youtube.com/watch?v=a")
+        channel = SimpleNamespace(members=[SimpleNamespace(bot=True)])
+        adapter = self._make_adapter(player, members=channel.members)
+
+        # A human (non-bot member) present: no pause.
+        adapter._voice_clients[111].channel.members.append(SimpleNamespace(bot=False))
+        adapter._pause_music_if_voice_empty(111)
+        assert player.paused is False
+
+        # Last human gone: pause, without auto-resume bookkeeping.
+        adapter._voice_clients[111].channel.members.pop()
+        adapter._pause_music_if_voice_empty(111)
+        assert player.paused is True
+        mixer.set_music_paused.assert_called_with(True)

@@ -300,7 +300,7 @@ class GatewayVoiceMixin:
 
     # --- /music (YouTube playback in the bound Discord voice channel) ---
 
-    _MUSIC_VERBS = {"play", "skip", "pause", "resume", "stop", "queue", "now", "status", "volume", "leave", "panel"}
+    _MUSIC_VERBS = {"play", "skip", "pause", "resume", "stop", "queue", "now", "status", "volume", "leave", "panel", "loop", "shuffle", "remove", "clear"}
 
     @staticmethod
     async def _music_call(fn, *args, **kwargs):
@@ -314,6 +314,7 @@ class GatewayVoiceMixin:
         return t(f"gateway.music.error_{code}") if code in {
             "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
             "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
+            "invalid_position", "bad_loop_mode",
         } else t("gateway.music.error_generic")
 
     @staticmethod
@@ -325,22 +326,43 @@ class GatewayVoiceMixin:
         minutes, seconds = divmod(rem, 60)
         return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
+    @staticmethod
+    def _music_requester_suffix(track: dict) -> str:
+        name = (track.get("requested_by_name") or track.get("requester")
+                or track.get("requested_by"))
+        if not name:
+            return ""
+        safe = str(name).replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+        return t("gateway.music.requested_by", name=safe)
+
     def _format_music_status(self, snapshot: dict, *, queue_only: bool = False) -> str:
         current = snapshot.get("current") if isinstance(snapshot, dict) else None
         queue = snapshot.get("queue") or []
+        last_skipped = snapshot.get("last_skipped") if isinstance(snapshot, dict) else None
         if not current and not queue:
-            return t("gateway.music.idle")
+            lines = [t("gateway.music.idle")]
+            if last_skipped:
+                lines.append(t("gateway.music.last_skipped",
+                               title=last_skipped.get("title") or "?"))
+            return "\n".join(lines)
         lines: list[str] = []
         if current:
             dur = self._format_track_duration(current.get("duration"))
             line = t("gateway.music.now_playing", title=current.get("title") or "?")
             if dur:
                 line += f" ({dur})"
+            line += self._music_requester_suffix(current)
             if snapshot.get("paused"):
                 line += t("gateway.music.paused_suffix")
             lines.append(line)
         if queue_only or current:
             lines.extend(self._format_music_queue_lines(queue, queue_only=queue_only))
+        loop_mode = snapshot.get("loop_mode") if isinstance(snapshot, dict) else None
+        if loop_mode and loop_mode != "off":
+            lines.append(t("gateway.music.loop_status", mode=loop_mode))
+        if last_skipped:
+            lines.append(t("gateway.music.last_skipped",
+                           title=last_skipped.get("title") or "?"))
         return "\n".join(lines)
 
     def _format_music_queue_lines(self, queue: list, *, queue_only: bool = False) -> list[str]:
@@ -350,7 +372,10 @@ class GatewayVoiceMixin:
         for i, track in enumerate(queue[:10], 1):
             dur = self._format_track_duration(track.get("duration"))
             line = t("gateway.music.queue_line", position=i, title=track.get("title") or "?")
-            lines.append(f"{line} ({dur})" if dur else line)
+            if dur:
+                line += f" ({dur})"
+            line += self._music_requester_suffix(track)
+            lines.append(line)
         if len(queue) > 10:
             lines.append(t("gateway.music.more_tracks", count=len(queue) - 10))
         return lines
@@ -436,6 +461,10 @@ class GatewayVoiceMixin:
             "status": self._music_status_action,
             "volume": self._music_volume_action,
             "panel": self._music_panel_action,
+            "loop": self._music_loop_action,
+            "shuffle": self._music_shuffle_action,
+            "remove": self._music_remove_action,
+            "clear": self._music_clear_action,
         }
         return await handlers[action](event, adapter, guild_id, arg)
 
@@ -503,6 +532,47 @@ class GatewayVoiceMixin:
             return t("gateway.music.usage")
         result = await self._music_call(adapter.music_set_volume, guild_id, pct / 100.0)
         return t("gateway.music.volume_set", percent=round(result.get("volume", pct / 100.0) * 100))
+
+    async def _music_loop_action(self, event, adapter, guild_id, arg) -> str:
+        mode = arg.strip().split()[0].lower() if (arg or "").strip() else None
+        result = await self._music_call(adapter.music_loop, guild_id, mode)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        key = {"track": "gateway.music.loop_track", "queue": "gateway.music.loop_queue",
+               "off": "gateway.music.loop_off"}.get(
+                   result.get("loop_mode"), "gateway.music.loop_off")
+        return t(key)
+
+    async def _music_shuffle_action(self, event, adapter, guild_id, arg) -> str:
+        result = await self._music_call(adapter.music_shuffle, guild_id)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.shuffled", count=result.get("count", 0))
+
+    async def _music_remove_action(self, event, adapter, guild_id, arg) -> str:
+        position = self._parse_music_position(arg)
+        if position is None:
+            return t("gateway.music.error_invalid_position")
+        result = await self._music_call(adapter.music_remove, guild_id, position)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.removed", position=result.get("position", position),
+                 title=result.get("title") or "?")
+
+    async def _music_clear_action(self, event, adapter, guild_id, arg) -> str:
+        result = await self._music_call(adapter.music_clear, guild_id)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.cleared_queue", count=result.get("cleared", 0))
+
+    @staticmethod
+    def _parse_music_position(arg: str) -> Optional[int]:
+        token = (arg or "").strip().split()[0] if (arg or "").strip() else ""
+        try:
+            value = int(token)
+        except ValueError:
+            return None
+        return value if value >= 1 else None
 
     @staticmethod
     def _parse_music_volume(arg: str) -> Optional[int]:
