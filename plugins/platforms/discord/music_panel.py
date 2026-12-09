@@ -11,7 +11,9 @@ the guild of the interaction and are gated by the adapter's live allowlist;
 the panel embed is re-rendered from the player snapshot after each action.
 """
 
+import asyncio
 import logging
+from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 import discord
@@ -319,6 +321,7 @@ class MusicPanelView(discord.ui.View):
         super().__init__(timeout=None)
         self._adapter = adapter
         self._last_messages: dict[int, discord.Message] = {}
+        self._panel_locks: dict[int, asyncio.Lock] = {}
         # Assign the semantic rows + left-to-right order. discord.py snapshots
         # each item's rendered row when it is added, so re-add the items in
         # display order with ``row`` preset instead of relying on the class
@@ -351,6 +354,51 @@ class MusicPanelView(discord.ui.View):
 
     def forget_message(self, guild_id: int) -> None:
         self._last_messages.pop(int(guild_id), None)
+
+    def _panel_lock(self, guild_id: int) -> asyncio.Lock:
+        lock = self._panel_locks.get(int(guild_id))
+        if lock is None:
+            lock = self._panel_locks[int(guild_id)] = asyncio.Lock()
+        return lock
+
+    @staticmethod
+    async def _await_shielded(task):
+        """Await *task* to completion even if the caller is cancelled.
+
+        The refresh scheduler cancel-replaces its per-guild task on every
+        new state change (lyric line, progress tick, …); an unshielded
+        repost cancelled between send and delete strands the old panel in
+        the channel forever (nothing references it any more). Cancellation
+        is re-raised only once the wrapped task is done, so callers still
+        end up cancelled but the wrapped work always settles."""
+        while True:
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.done():
+                    raise
+
+    @asynccontextmanager
+    async def panel_operation(self, guild_id: int):
+        """Serialize every panel send/edit/delete for one guild.
+
+        Click refreshes run in the interaction task while track-change
+        refreshes run in the scheduler task; without serialization both
+        can capture the same old message, send two fresh panels, and each
+        delete only that shared predecessor — orphaning one panel per
+        race. The adapter's send/delete paths take the same lock."""
+        lock = self._panel_lock(guild_id)
+        acquire = asyncio.ensure_future(lock.acquire())
+        try:
+            await self._await_shielded(acquire)
+        except asyncio.CancelledError:
+            if acquire.done() and not acquire.cancelled():
+                lock.release()
+            raise
+        try:
+            yield
+        finally:
+            lock.release()
 
     def _sync_dynamic_controls(self, guild_id: int) -> None:
         """Reflect playback state on the shared view before an edit: playback
@@ -425,9 +473,28 @@ class MusicPanelView(discord.ui.View):
         return True
 
     async def _refresh_panel_message(self, guild_id: int, message, *, repost: bool) -> None:
-        if repost and await self._repost_panel_message(guild_id, message):
-            return
-        await self._edit_panel_message(guild_id, message)
+        async with self.panel_operation(guild_id):
+            # Re-read under the lock: a concurrent refresh may already have
+            # replaced (and deleted) the message we were handed, and the
+            # canonical pointer must never regress to that stale message.
+            current = self._last_messages.get(int(guild_id)) or message
+            if current is None:
+                return
+            if self._last_messages.get(int(guild_id)) is None:
+                self.remember_message(guild_id, current)
+            if repost:
+                # Shielded: the scheduler may cancel this task mid-repost;
+                # the send+remember+delete sequence must still settle.
+                repost_task = asyncio.ensure_future(
+                    self._repost_panel_message(int(guild_id), current))
+                try:
+                    reposted = await self._await_shielded(repost_task)
+                except Exception:  # health: allow BLE001 -- repost is cosmetic; edit fallback follows
+                    logger.debug("[Discord] music panel repost failed", exc_info=True)
+                    reposted = False
+                if reposted:
+                    return
+            await self._edit_panel_message(int(guild_id), current)
 
     async def _refresh(self, interaction: discord.Interaction) -> None:
         guild_id = interaction.guild.id if interaction.guild else None
@@ -440,8 +507,10 @@ class MusicPanelView(discord.ui.View):
         # posted before a gateway restart, which aren't remembered yet).
         # Clicking also bumps it back to the channel bottom (delete+repost) —
         # but only while the bot is in a voice channel (an idle panel posted
-        # ahead of a session just edits in place).
-        self.remember_message(guild_id, message)
+        # ahead of a session just edits in place). The canonical pointer is
+        # (re-)read and recorded under the panel lock in
+        # _refresh_panel_message, so a concurrent refresh can't regress it
+        # to a stale message.
         await self._refresh_panel_message(
             guild_id, message, repost=self._bot_in_voice(guild_id))
 

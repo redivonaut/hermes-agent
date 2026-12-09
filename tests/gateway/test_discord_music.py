@@ -1620,3 +1620,66 @@ class TestMusicNowPlayingDisplay:
         await adapter._update_music_now_playing_display(111)
         channel.edit.assert_not_awaited()
         adapter._client.change_presence.assert_not_awaited()
+
+
+class TestMusicPanelStaleSweep:
+    @pytest.mark.asyncio
+    async def test_send_music_panel_sweeps_orphaned_panels(self):
+        # Orphaned panels stranded by interrupted reposts are invisible to
+        # the canonical-pointer bookkeeping; posting a fresh panel sweeps
+        # the bot's other panel posts out of the recent channel history.
+        from plugins.platforms.discord.adapter import DiscordAdapter
+        from gateway.config import Platform, PlatformConfig
+
+        config = PlatformConfig(enabled=True, extra={})
+        config.token = "fake-token"
+        adapter = object.__new__(DiscordAdapter)
+        adapter.platform = Platform.DISCORD
+        adapter.config = config
+        bot_id = 999999
+
+        def panel_message(mid, author_id):
+            return SimpleNamespace(
+                id=mid,
+                author=SimpleNamespace(id=author_id, bot=author_id == bot_id),
+                components=[SimpleNamespace(children=[
+                    SimpleNamespace(custom_id="music_panel:skip")])],
+                delete=AsyncMock())
+
+        orphan = panel_message(10, bot_id)
+        keep = panel_message(11, bot_id)
+        bot_text = SimpleNamespace(
+            id=12, author=SimpleNamespace(id=bot_id, bot=True),
+            components=[], delete=AsyncMock())
+        user_panel = panel_message(13, 4242)
+        history_messages = [keep, orphan, bot_text, user_panel]
+
+        async def _history(limit=50):
+            for message in history_messages:
+                yield message
+
+        new_message = SimpleNamespace(id=11, delete=AsyncMock())
+        channel = SimpleNamespace(
+            id=555,
+            send=AsyncMock(return_value=new_message),
+            history=lambda limit=50: _history(limit=limit))
+        remembered = []
+        fake_view = SimpleNamespace(
+            remember_message=lambda gid, msg: remembered.append((gid, msg)),
+            panel_message=lambda gid: None)
+        adapter._music_panel_view_obj = fake_view
+        adapter._music_panels = {}
+        adapter._music_panel_registered = True
+        adapter._client = SimpleNamespace(
+            user=SimpleNamespace(id=bot_id),
+            get_channel=lambda cid: channel)
+        adapter.music_status = lambda gid: {
+            "current": None, "queue": [], "paused": False, "volume": 0.9,
+            "loop_mode": "off", "last_skipped": None}
+
+        assert await adapter.send_music_panel(111, 555) is True
+        orphan.delete.assert_awaited_once()
+        keep.delete.assert_not_awaited()
+        bot_text.delete.assert_not_awaited()
+        user_panel.delete.assert_not_awaited()
+        assert remembered == [(111, new_message)]

@@ -5,6 +5,7 @@ Split out of test_discord_music.py so each test file stays under the
 music test file; this file carries its own panel adapter/interaction
 helpers."""
 
+import asyncio
 import os
 import sys
 from types import SimpleNamespace
@@ -601,4 +602,77 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await _panel_child(more, "music_panel:panel_delete").callback(interaction)
         assert "no music panel" in _reply_text(interaction).lower()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_reposts_leave_exactly_one_panel(self, panel_mod):
+        # Regression: a click repost and a track-change repost used to both
+        # capture the same old message, send two fresh panels, and each
+        # delete only that shared predecessor — orphaning one panel per race.
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        live = {1}
+
+        def make_message(mid):
+            async def _delete():
+                live.discard(mid)
+            return SimpleNamespace(
+                id=mid, edit=AsyncMock(), delete=AsyncMock(side_effect=_delete))
+
+        next_id = [2]
+
+        async def _send(**kwargs):
+            mid = next_id[0]
+            next_id[0] += 1
+            message = make_message(mid)
+            message.channel = channel
+            live.add(mid)
+            await asyncio.sleep(0)  # interleave like real HTTP round-trips
+            return message
+
+        channel = SimpleNamespace(send=_send)
+        old = make_message(1)
+        old.channel = channel
+        view.remember_message(111, old)
+        await asyncio.gather(
+            view.refresh_guild(111, repost=True),
+            view.refresh_guild(111, repost=True))
+        assert live == {view.panel_message(111).id}
+
+    @pytest.mark.asyncio
+    async def test_repost_cancellation_mid_delete_still_removes_old(self, panel_mod):
+        # Regression: the refresh scheduler cancel-replaces its task on every
+        # lyric/progress event; a repost cancelled between send and delete
+        # stranded the old panel in the channel forever.
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        live = {1}
+        delete_started = asyncio.Event()
+        release_delete = asyncio.Event()
+
+        async def _blocking_delete():
+            delete_started.set()
+            await release_delete.wait()
+            live.discard(1)
+
+        async def _send(**kwargs):
+            message = SimpleNamespace(
+                id=2, edit=AsyncMock(), delete=AsyncMock(), channel=channel)
+            live.add(2)
+            return message
+
+        channel = SimpleNamespace(send=_send)
+        old = SimpleNamespace(
+            id=1, edit=AsyncMock(), channel=channel,
+            delete=AsyncMock(side_effect=_blocking_delete))
+        view.remember_message(111, old)
+        task = asyncio.create_task(view.refresh_guild(111, repost=True))
+        started = asyncio.ensure_future(delete_started.wait())
+        await asyncio.wait_for(started, timeout=5)
+        task.cancel()
+        release_delete.set()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        except asyncio.CancelledError:
+            pass
+        assert live == {view.panel_message(111).id} == {2}
 
