@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -22,8 +21,8 @@ from hermes_cli.config import load_config
 
 
 @pytest.fixture()
-def isolated_home(monkeypatch):
-    home = tempfile.mkdtemp()
+def isolated_home(tmp_path, monkeypatch):
+    home = str(tmp_path)
     monkeypatch.setenv("HERMES_HOME", home)
     config_module._LOAD_CONFIG_CACHE.clear()
     config_module._RAW_CONFIG_CACHE.clear()
@@ -90,3 +89,49 @@ def test_non_mapping_warning_does_not_echo_configuration_values(isolated_home, c
     assert "agent" in caplog.text
     assert "list" in caplog.text
     assert value not in caplog.text
+
+
+def _agent_section_after_load(home: str, text: str) -> dict:
+    Path(home, "config.yaml").write_text(text, encoding="utf-8")
+    config_module._LOAD_CONFIG_CACHE.clear()
+    return load_config()["agent"]
+
+
+@pytest.mark.parametrize("agent_spelling", ["fast", "true", "90", "[max_turns]", ""])
+def test_malformed_agent_section_keeps_the_agent_defaults(isolated_home, agent_spelling):
+    defaults = _agent_section_after_load(isolated_home, "display: {}\n")
+    assert _agent_section_after_load(isolated_home, f"agent: {agent_spelling}\n") == defaults
+
+
+def test_root_max_turns_still_relocates_beside_a_malformed_agent_section(isolated_home):
+    assert _agent_section_after_load(isolated_home, "agent: fast\nmax_turns: 5\n")["max_turns"] == 5
+
+
+def test_effective_loader_serves_a_malformed_agent_section_as_a_mapping(isolated_home):
+    """Gateway, TUI and cron read ``agent`` through ``load_user_config_effective`` and index it."""
+    from hermes_cli.config_effective import load_user_config_effective
+
+    Path(isolated_home, "config.yaml").write_text("agent: fast\nmodel:\n  default: x/y\n", encoding="utf-8")
+    config = load_user_config_effective()
+    assert config["agent"] == {}
+    assert config["model"]["default"] == "x/y"
+
+
+def test_migrate_config_rewrites_a_malformed_agent_section_as_a_mapping(isolated_home):
+    config_path = Path(isolated_home, "config.yaml")
+    config_path.write_text("agent: fast\nmodel:\n  default: x/y\n", encoding="utf-8")
+    config_module.migrate_config(interactive=False, quiet=True)
+    saved = config_module.read_user_config_raw(config_path)
+    assert isinstance(saved.get("agent", {}), dict)
+    assert saved["model"]["default"] == "x/y"
+
+
+def test_one_malformed_section_warns_once_across_both_loaders(isolated_home, caplog):
+    """The CLI reads the file through load_config() and load_user_config_effective()."""
+    from hermes_cli.config_effective import load_user_config_effective
+
+    Path(isolated_home, "config.yaml").write_text(f"agent: {secrets.token_hex(8)}\n", encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        load_config()
+        load_user_config_effective()
+    assert sum("'agent' section" in record.getMessage() for record in caplog.records) == 1
