@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import time
 import urllib.request
+from bisect import bisect_right
 from pathlib import Path
 from collections import deque
 from dataclasses import dataclass, replace
@@ -552,6 +553,86 @@ def _strip_synced_timestamps(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
+_LRC_TIMESTAMP = re.compile(r"\[(\d+):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+_VTT_TIMING = re.compile(r"(?:(\d+):)?(\d{1,2}):(\d{2})[.:](\d{3})\s*-->")
+
+
+def parse_synced_lyrics(text: str) -> list[tuple[float, str]]:
+    """Timed (seconds, line) pairs from LRCLIB syncedLyrics (LRC format).
+
+    A line may carry several timestamps (repeated passages); empty bodies
+    are instrumental breaks and render as ♪."""
+    out: list[tuple[float, str]] = []
+    for raw in (text or "").splitlines():
+        stamps = list(_LRC_TIMESTAMP.finditer(raw))
+        if not stamps:
+            continue
+        body = re.sub(r"<[^>]+>", "", _LRC_TIMESTAMP.sub("", raw))
+        body = " ".join(body.split()) or "♪"
+        for stamp in stamps:
+            fraction = stamp.group(3) or ""
+            at = int(stamp.group(1)) * 60 + int(stamp.group(2))
+            if fraction:
+                at += int(fraction) / (10 ** len(fraction))
+            out.append((float(at), body))
+    out.sort(key=lambda item: item[0])
+    deduped: list[tuple[float, str]] = []
+    for item in out:
+        if deduped and deduped[-1] == item:
+            continue
+        deduped.append(item)
+    return deduped
+
+
+def parse_vtt_timed(text: str) -> list[tuple[float, str]]:
+    """Timed (seconds, line) pairs from a WebVTT caption body.
+
+    Rolling auto-captions repeat the previous cue's words inside the next
+    cue; a cue that extends the previous line replaces it in place so the
+    synced window shows the full current phrase, not fragments."""
+    out: list[tuple[float, str]] = []
+    pending_at: Optional[float] = None
+    pending: list[str] = []
+
+    def flush() -> None:
+        nonlocal pending_at, pending
+        body = re.sub(r"<[^>]+>", "", " ".join(" ".join(pending).split())).strip()
+        at, pending, pending_at = pending_at, [], None
+        if at is None or not body or (out and body == out[-1][1]):
+            return
+        if out and body.startswith(out[-1][1]) and len(out[-1][1]) >= 4:
+            out[-1] = (out[-1][0], body)
+            return
+        out.append((at, body))
+
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        match = _VTT_TIMING.search(line) if "-->" in line else None
+        if match:
+            flush()
+            pending_at = (int(match.group(1) or 0) * 3600 + int(match.group(2)) * 60
+                          + int(match.group(3)) + int(match.group(4)) / 1000.0)
+        elif not line or line == "WEBVTT" or line.startswith(("Kind:", "Language:")):
+            flush()
+        elif pending_at is not None:
+            pending.append(line)
+    flush()
+    return out[:400]
+
+
+def synced_lyric_window(lines: list[tuple[float, str]], position: float, *,
+                        before: int = 2, after: int = 4) -> list[tuple[str, bool]]:
+    """(text, is_current) window around the lyric line active at position."""
+    if not lines:
+        return []
+    index = bisect_right([at for at, _ in lines], float(position or 0.0)) - 1
+    if index < 0:
+        return [(text, False) for _, text in lines[: before + after + 1]]
+    start = max(0, index - before)
+    return [(text, offset == index)
+            for offset, (_, text) in enumerate(lines[start: index + after + 1], start)]
+
+
 def _split_artist_title(track: Track) -> tuple[Optional[str], str]:
     title = _clean_search_title(track.title)
     if " - " in title:
@@ -563,8 +644,8 @@ def _split_artist_title(track: Track) -> tuple[Optional[str], str]:
     return None, title
 
 
-def _fetch_youtube_subtitles(track: Track) -> Optional[str]:
-    """First English subtitle/caption track for ``track`` as plain text."""
+def _first_vtt_text(track: Track) -> Optional[str]:
+    """Raw WebVTT body of the first English subtitle/caption track."""
     ytdlp = _import_ytdlp()
     with ytdlp.YoutubeDL(_yt_opts()) as ydl:
         info = ydl.extract_info(track.url, download=False)
@@ -578,14 +659,24 @@ def _fetch_youtube_subtitles(track: Track) -> Optional[str]:
             vtt = next((e for e in entries if isinstance(e, dict)
                         and e.get("ext") == "vtt" and e.get("url")), None)
             if vtt:
-                text = _parse_vtt_text(_fetch_text(str(vtt["url"])))
-                if text:
-                    return text
+                return _fetch_text(str(vtt["url"]))
     return None
 
 
-def _fetch_lrclib_lyrics(track: Track) -> Optional[str]:
-    """LRCLIB plain/synced lyrics for the track's artist/title, if listed."""
+def _fetch_youtube_subtitles(track: Track) -> Optional[str]:
+    """First English subtitle/caption track for ``track`` as plain text."""
+    vtt = _first_vtt_text(track)
+    return _parse_vtt_text(vtt) if vtt else None
+
+
+def _fetch_youtube_subtitle_lines(track: Track) -> list[tuple[float, str]]:
+    """Timed caption lines for ``track`` (panel synced-lyrics fallback)."""
+    vtt = _first_vtt_text(track)
+    return parse_vtt_timed(vtt) if vtt else []
+
+
+def _fetch_lrclib_payload(track: Track) -> Optional[dict[str, Any]]:
+    """Raw LRCLIB response (plainLyrics + syncedLyrics) for artist/title."""
     artist, title = _split_artist_title(track)
     params = {"track_name": title}
     if artist:
@@ -599,6 +690,12 @@ def _fetch_lrclib_lyrics(track: Track) -> Optional[str]:
     except Exception:  # health: allow BLE001 -- lyrics are best-effort; absence is a normal result
         logger.debug("music LRCLIB lookup failed (guild track=%s)", track.url[:80])
         return None
+    return data if isinstance(data, dict) else None
+
+
+def _fetch_lrclib_lyrics(track: Track) -> Optional[str]:
+    """LRCLIB plain/synced lyrics for the track's artist/title, if listed."""
+    data = _fetch_lrclib_payload(track)
     if not isinstance(data, dict):
         return None
     plain = str(data.get("plainLyrics") or "").strip()
@@ -619,6 +716,25 @@ def fetch_lyrics(track: Track) -> Optional[str]:
         if text and text.strip():
             return text.strip()
     return None
+
+
+def fetch_timed_lyrics(track: Track) -> list[tuple[float, str]]:
+    """Timed lyric lines for ``track``: LRCLIB synced lyrics first
+    (purpose-built karaoke lines), then timed captions. Worker-thread."""
+    try:
+        data = _fetch_lrclib_payload(track)
+        synced = (parse_synced_lyrics(str(data.get("syncedLyrics") or ""))
+                  if isinstance(data, dict) else [])
+    except Exception:  # health: allow BLE001 -- timed lyrics are best-effort; caption fallback follows
+        logger.debug("music timed LRCLIB lookup failed", exc_info=True)
+        synced = []
+    if synced:
+        return synced
+    try:
+        return _fetch_youtube_subtitle_lines(track)
+    except Exception:  # health: allow BLE001 -- timed lyrics are best-effort; absence just means no sync window
+        logger.debug("music timed caption lookup failed", exc_info=True)
+        return []
 
 
 def cache_key_for_url(url: str) -> str:
@@ -861,6 +977,14 @@ class MusicPlayer:
         self._autoplay_pending: list[Track] = []
         self._autoplay_task: Optional[asyncio.Task] = None
         self._autoplay_failures = 0
+        # Synced-lyrics panel mode (persisted): timed lines per track URL
+        # (empty list = lookup attempted, none available), in-flight loads,
+        # and the poll loop's last-notified line index/throttle.
+        self.lyrics_sync_enabled = False
+        self._timed_lyrics: dict[str, list[tuple[float, str]]] = {}
+        self._lyrics_loads: set[str] = set()
+        self._last_lyric_index = -2
+        self._last_lyric_notify = 0.0
         self._state_path = Path(state_path) if state_path else None
         if self._state_path is not None:
             self._load_state()
@@ -895,6 +1019,7 @@ class MusicPlayer:
         if data.get("loop_mode") in LOOP_MODES:
             self.loop_mode = str(data["loop_mode"])
         self.autoplay_enabled = bool(data.get("autoplay_enabled"))
+        self.lyrics_sync_enabled = bool(data.get("lyrics_sync_enabled"))
         preset = normalize_audio_preset(data.get("audio_preset"))
         if preset:
             self.audio_preset = preset
@@ -933,6 +1058,7 @@ class MusicPlayer:
                 "queue": [t.to_dict() for t in self._queue],
                 "volume": self.volume, "loop_mode": self.loop_mode,
                 "autoplay_enabled": self.autoplay_enabled,
+                "lyrics_sync_enabled": self.lyrics_sync_enabled,
                 "audio_preset": self.audio_preset,
                 "stats": self._stats_state()}
         try:
@@ -1328,6 +1454,95 @@ class MusicPlayer:
         self._notify_state_change("queue_changed", target)
         return {"ok": True, "title": target.title}
 
+    # -- synced lyrics (panel) ------------------------------------------------
+
+    def set_lyrics_sync(self, enabled: bool) -> dict[str, Any]:
+        """Toggle the panel synced-lyrics window; kick off the timed-lyrics
+        load for the current track when turning on."""
+        self.lyrics_sync_enabled = bool(enabled)
+        self._persist()
+        if self.lyrics_sync_enabled and self.current is not None:
+            self._schedule_timed_lyrics(self.current)
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "lyrics_sync_enabled": self.lyrics_sync_enabled}
+
+    def _schedule_timed_lyrics(self, track: Track) -> None:
+        if track.url in self._timed_lyrics or track.url in self._lyrics_loads:
+            return
+        self._lyrics_loads.add(track.url)
+        if self._spawn_background(self._load_timed_lyrics(track)) is None:
+            self._lyrics_loads.discard(track.url)
+
+    async def _load_timed_lyrics(self, track: Track) -> None:
+        try:
+            lines = await asyncio.to_thread(fetch_timed_lyrics, track)
+        except Exception:  # health: allow BLE001 -- synced lyrics are polish; playback continues without them
+            logger.debug("music timed lyrics load failed (guild=%s)", self.guild_id, exc_info=True)
+            lines = []
+        finally:
+            self._lyrics_loads.discard(track.url)
+        self._store_timed_lyrics(track.url, lines)
+        if self.current is track:
+            self._last_lyric_index = -2
+            self._notify_state_change("lyrics_ready", track)
+
+    def _store_timed_lyrics(self, url: str, lines: list[tuple[float, str]]) -> None:
+        if url not in self._timed_lyrics and len(self._timed_lyrics) >= 8:
+            self._timed_lyrics.pop(next(iter(self._timed_lyrics)))
+        self._timed_lyrics[url] = list(lines or [])
+
+    async def ensure_timed_lyrics(self) -> bool:
+        """Load (awaited) the current track's timed lines; True when synced
+        lyrics exist. Used by the /music lyrics plain-text fallback choice."""
+        if self.current is None:
+            return False
+        cached = self._timed_lyrics.get(self.current.url)
+        if cached is not None:
+            return bool(cached)
+        lines = await asyncio.to_thread(fetch_timed_lyrics, self.current)
+        self._store_timed_lyrics(self.current.url, lines)
+        return bool(lines)
+
+    def _lyrics_snapshot(self, position: float) -> dict[str, Any]:
+        """Synced-lyrics panel state for the current track at ``position``."""
+        state = "off"
+        window: list[dict[str, Any]] = []
+        if self.lyrics_sync_enabled:
+            if self.current is None:
+                state = "unavailable"
+            elif self.current.url in self._lyrics_loads:
+                state = "pending"
+            else:
+                lines = self._timed_lyrics.get(self.current.url) or []
+                window = [{"text": text, "current": is_current}
+                          for text, is_current in synced_lyric_window(lines, position)]
+                state = "synced" if window else "unavailable"
+        return {"lyrics_sync_enabled": self.lyrics_sync_enabled,
+                "lyrics_state": state, "lyrics_window": window}
+
+    def _maybe_notify_lyric_line(self, track: Track) -> None:
+        """Panel-refresh hook when the active lyric line changes (throttled).
+
+        Calls the adapter hook directly instead of _notify_state_change:
+        a line tick must not rewrite the state file or kick prefetch work."""
+        if not self.lyrics_sync_enabled:
+            return
+        lines = self._timed_lyrics.get(track.url)
+        if not lines:
+            return
+        index = bisect_right([at for at, _ in lines], self._position_now()) - 1
+        now = time.monotonic()
+        if index == self._last_lyric_index or now - self._last_lyric_notify < 1.5:
+            return
+        self._last_lyric_index = index
+        self._last_lyric_notify = now
+        fn = getattr(self._adapter, "_on_music_state_change", None)
+        if callable(fn):
+            try:
+                fn(self.guild_id, "lyrics_line", track.to_dict(), None)
+            except Exception:  # health: allow BLE001 -- lyric line refresh is cosmetic; supervisor continues
+                logger.debug("music lyric-line hook failed (guild=%s)", self.guild_id)
+
     # -- sleep timer ----------------------------------------------------------
 
     def _clear_sleep(self) -> None:
@@ -1557,7 +1772,8 @@ class MusicPlayer:
                 "remaining_seconds": remaining,
                 "queue_remaining_seconds": queue_remaining,
                 "sleep_remaining_seconds": sleep_remaining,
-                "sleep_after_track": self._sleep_after_track}
+                "sleep_after_track": self._sleep_after_track,
+                **self._lyrics_snapshot(position)}
 
     # -- supervisor ---------------------------------------------------------
 
@@ -1633,6 +1849,7 @@ class MusicPlayer:
                     self._seek_target = None
                     self._position_base = 0.0
                     self._position_since = None
+                    self._last_lyric_index = -2
                     self._advance = asyncio.Event()
                 track = self.current
                 outcome = await self._play_current()
@@ -1750,6 +1967,9 @@ class MusicPlayer:
             self._adapter_hook("_cancel_voice_timeout")
             if first_segment:
                 self._record_play(track)
+                self._last_lyric_index = -2
+                if self.lyrics_sync_enabled:
+                    self._schedule_timed_lyrics(track)
                 self._notify_state_change("track_started", track)
                 if cached_file is None:
                     self._schedule_cache_download(track)
@@ -1768,6 +1988,7 @@ class MusicPlayer:
                     if now - last_reset > 60:
                         self._adapter_hook("_reset_voice_timeout")
                         last_reset = now
+                    self._maybe_notify_lyric_line(track)
                     await asyncio.sleep(0.25)
                 if outcome != "sleep":
                     if self._seek_target is not None:

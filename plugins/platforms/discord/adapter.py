@@ -4017,6 +4017,24 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return {"ok": False, "error_code": "no_results"}
         return {"ok": True, "title": track.title, "lyrics": text}
 
+    def music_set_lyrics_sync(self, guild_id: int, enabled: bool) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).set_lyrics_sync(bool(enabled))
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    async def music_timed_lyrics_available(self, guild_id: int) -> dict[str, Any]:
+        """Ensure the current track's timed lyrics loaded; reports whether a
+        synced panel window exists (drives the /music lyrics fallback)."""
+        player = self._music_player_for(guild_id)
+        if player.current is None:
+            return {"ok": False, "error_code": "nothing_playing"}
+        try:
+            available = await player.ensure_timed_lyrics()
+        except Exception as e:  # health: allow BLE001 -- lyrics lookup is best-effort
+            return self._music_error(e)
+        return {"ok": True, "available": available, "title": player.current.title}
+
     def music_stats(self, guild_id: int) -> dict[str, Any]:
         snapshot = self.music_status(guild_id)
         return {"ok": True, "stats": snapshot.get("stats") or {}}

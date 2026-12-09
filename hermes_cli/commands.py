@@ -227,7 +227,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
                desktop="composer-voice"),
     CommandDef("music", "Play music audio in a Discord voice channel", "Configuration",
                gateway_only=True, busy_policy="dispatch", desktop="messaging",
-               args_hint="[<link>|<search terms>|panel|play <url|terms>|next <url|terms>|search <terms>|skip|pause|resume|back|restart|seek <pos|+/-secs>|forward [secs]|rewind [secs]|undo|sleep [track|off|minutes]|autoplay [on|off]|preset [<name>]|lyrics|stats|recent|stop|queue|now|loop|shuffle|remove <n>|move <from> <to>|clear|volume <0-100>|leave]",
+               args_hint="[<link>|<search terms>|panel|play <url|terms>|next <url|terms>|search <terms>|skip|pause|resume|back|restart|seek <pos|+/-secs>|forward [secs]|rewind [secs]|undo|sleep [track|off|minutes]|autoplay [on|off]|preset [<name>]|lyrics [off]|stats|recent|stop|queue|now|loop|shuffle|remove <n>|move <from> <to>|clear|volume <0-100>|leave]",
                subcommands=("panel", "play", "search", "next", "skip", "pause", "resume", "back", "restart", "seek", "undo", "sleep", "autoplay", "preset", "lyrics", "stats", "stop", "queue", "now", "loop", "shuffle", "remove", "move", "clear", "volume", "leave")),
     CommandDef("wake", "Toggle the 'Hey Hermes' wake word listener", "Configuration",
                cli_only=True, args_hint="[on|off|status]", subcommands=("on", "off", "status")),

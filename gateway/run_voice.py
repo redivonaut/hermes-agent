@@ -832,6 +832,22 @@ class GatewayVoiceMixin:
     async def _music_lyrics_action(self, event, adapter, guild_id, arg) -> str:
         if not hasattr(adapter, "music_lyrics"):
             return t("gateway.music.unsupported")
+        token = (arg or "").strip().split()[0].lower() if (arg or "").strip() else ""
+        if token in {"off", "cancel", "none"} and hasattr(adapter, "music_set_lyrics_sync"):
+            result = await self._music_call(adapter.music_set_lyrics_sync, guild_id, False)
+            if not result.get("ok"):
+                return self._music_error_reply(result.get("error_code"))
+            return t("gateway.music.lyrics_sync_off")
+        if hasattr(adapter, "music_set_lyrics_sync") and hasattr(
+                adapter, "music_timed_lyrics_available"):
+            # Turn on the panel's synced-lyrics window; only dump plain text
+            # when the track has no timed version to sync to.
+            result = await self._music_call(adapter.music_set_lyrics_sync, guild_id, True)
+            if not result.get("ok"):
+                return self._music_error_reply(result.get("error_code"))
+            timed = await self._music_call(adapter.music_timed_lyrics_available, guild_id)
+            if timed.get("ok") and timed.get("available"):
+                return t("gateway.music.lyrics_sync_on_panel")
         result = await self._music_call(adapter.music_lyrics, guild_id)
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
