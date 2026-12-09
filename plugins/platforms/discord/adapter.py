@@ -174,15 +174,18 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
      (("action", str, "", "platform.discord.command.music.arg_action",
        (("platform.discord.command.music.choice_panel", "panel"),
         ("platform.discord.command.music.choice_play", "play"),
+        ("platform.discord.command.music.choice_search", "search"),
         ("platform.discord.command.music.choice_skip", "skip"),
         ("platform.discord.command.music.choice_pause", "pause"),
         ("platform.discord.command.music.choice_resume", "resume"),
         ("platform.discord.command.music.choice_stop", "stop"),
         ("platform.discord.command.music.choice_queue", "queue"),
         ("platform.discord.command.music.choice_now", "now"),
+        ("platform.discord.command.music.choice_next", "next"),
         ("platform.discord.command.music.choice_loop", "loop"),
         ("platform.discord.command.music.choice_shuffle", "shuffle"),
         ("platform.discord.command.music.choice_remove", "remove"),
+        ("platform.discord.command.music.choice_move", "move"),
         ("platform.discord.command.music.choice_clear", "clear"),
         ("platform.discord.command.music.choice_volume", "volume"),
         ("platform.discord.command.music.choice_leave", "leave"))),
@@ -1334,6 +1337,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         from hermes_constants import get_hermes_home
         from plugins.platforms.discord.recovery import DiscordRecoveryStore
         self._discord_recovery_store = DiscordRecoveryStore(get_hermes_home())
+        # Per-guild music persistence dir + last spoken-announcement track per guild.
+        self._music_state_dir = get_hermes_home() / "discord-music"
+        self._music_announced: dict[int, str] = {}
         # Dedup cache: Discord RESUME replays events after reconnects.
         self._dedup = MessageDeduplicator()
         # Reply threading mode: "off", "first" (default; first chunk only), "all" (every chunk).
@@ -3414,6 +3420,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             "ack_phrases": None,     # None = the localized defaults (``_default_voice_ack_phrases``)
             "music_gain": 0.9,       # YouTube playback loudness (0.0-1.0); /music volume overrides per guild
             "music_duck_gain": 0.15, # music loudness while Hermes speech/TTS plays over it
+            "music_announce_enabled": True,  # speak "Now playing ..." on each track change
         }
         try:
             from hermes_cli.config import read_raw_config
@@ -3765,6 +3772,20 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     # --- YouTube music playback (per-guild MusicPlayer over the voice mixer) ---
 
+    def _music_state_path(self, guild_id: int):
+        """Per-guild music state file under this profile's home (queue/volume/
+        loop survive restarts); None when the home can't be resolved."""
+        base = getattr(self, "_music_state_dir", None)
+        if base is None:
+            try:
+                from hermes_constants import get_hermes_home
+                base = get_hermes_home() / "discord-music"
+            except Exception:  # health: allow BLE001 -- persistence is best-effort; playback works without it
+                logger.debug("[Discord] music state dir unavailable", exc_info=True)
+                return None
+            self._music_state_dir = base
+        return base / f"{int(guild_id)}.json"
+
     def _music_player_for(self, guild_id: int):
         players = getattr(self, "_music_players", None)
         if players is None:
@@ -3773,9 +3794,23 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if player is None:
             cfg = getattr(self, "_voice_fx_cfg", {}) or {}
             player = _music_player_module().MusicPlayer(
-                self, guild_id, volume=float(cfg.get("music_gain", 0.9)))
+                self, guild_id, volume=float(cfg.get("music_gain", 0.9)),
+                state_path=self._music_state_path(guild_id))
             players[guild_id] = player
         return player
+
+    async def _ensure_music_mixer(self, guild_id: int) -> bool:
+        """Install the voice mixer on the live connection when missing
+        (voice_fx may not have installed one at join). False when not connected."""
+        if guild_id in getattr(self, "_voice_mixers", {}):
+            return True
+        vc = getattr(self, "_voice_clients", {}).get(guild_id)
+        if vc is None or not vc.is_connected():
+            return False
+        fx = getattr(self, "_voice_fx_cfg", {}) or {}
+        with_ambient = bool(fx.get("enabled") and fx.get("ambient_enabled", True))
+        await self._install_voice_mixer(guild_id, vc, ambient=with_ambient)
+        return True
 
     def _music_error(self, exc: Exception) -> dict[str, Any]:
         code = getattr(exc, "code", None) or "extract_failed"
@@ -3783,20 +3818,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return {"ok": False, "error_code": code}
 
     async def play_music_youtube(self, guild_id: int, url: str, *,
-                                 requested_by: Optional[str] = None) -> dict[str, Any]:
+                                 requested_by: Optional[str] = None,
+                                 play_next: bool = False) -> dict[str, Any]:
         """Enqueue a YouTube link on the guild's music player (installing the
-        voice mixer on the live connection first when voice_fx never did)."""
+        voice mixer on the live connection first when voice_fx never did).
+        ``play_next`` puts the track at the head of the queue."""
         try:
             if not self._numpy_available():
                 return {"ok": False, "error_code": "numpy_missing"}
-            if guild_id not in getattr(self, "_voice_mixers", {}):
-                vc = getattr(self, "_voice_clients", {}).get(guild_id)
-                if vc is None or not vc.is_connected():
-                    return {"ok": False, "error_code": "not_connected"}
-                fx = getattr(self, "_voice_fx_cfg", {}) or {}
-                with_ambient = bool(fx.get("enabled") and fx.get("ambient_enabled", True))
-                await self._install_voice_mixer(guild_id, vc, ambient=with_ambient)
-            return await self._music_player_for(guild_id).enqueue(url, requested_by=requested_by)
+            if not await self._ensure_music_mixer(guild_id):
+                return {"ok": False, "error_code": "not_connected"}
+            return await self._music_player_for(guild_id).enqueue(
+                url, requested_by=requested_by, at_front=play_next)
         except _music_player_module().MusicPlaybackError as e:
             return self._music_error(e)
         except Exception as e:  # health: allow BLE001 -- playback boundary converts any failure to an error code for the gateway
@@ -3814,11 +3847,26 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         except _music_player_module().MusicPlaybackError as e:
             return self._music_error(e)
 
-    def music_resume(self, guild_id: int) -> dict[str, Any]:
+    async def music_resume(self, guild_id: int) -> dict[str, Any]:
         try:
+            # A restored queue (post-restart) resumes into a fresh connection
+            # that has no mixer yet; install it like the play path does.
+            await self._ensure_music_mixer(guild_id)
             return self._music_player_for(guild_id).resume()
         except _music_player_module().MusicPlaybackError as e:
             return self._music_error(e)
+
+    async def search_music(self, query: str, *, limit: int = 5) -> dict[str, Any]:
+        """Search YouTube by text; ``results`` are track dicts ({title, url,
+        duration, requested_by}) in match order. Empty list when no matches."""
+        try:
+            tracks = await asyncio.to_thread(
+                _music_player_module().search_tracks, query, limit=limit)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+        except Exception as e:  # health: allow BLE001 -- search boundary converts any failure to an error code
+            return self._music_error(e)
+        return {"ok": True, "results": [t.to_dict() for t in tracks]}
 
     async def music_stop(self, guild_id: int) -> dict[str, Any]:
         try:
@@ -3857,6 +3905,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     def music_remove(self, guild_id: int, position: int) -> dict[str, Any]:
         try:
             return self._music_player_for(guild_id).remove(position)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_move(self, guild_id: int, from_position: int, to_position: int) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).move(from_position, to_position)
         except _music_player_module().MusicPlaybackError as e:
             return self._music_error(e)
 
@@ -3911,6 +3965,78 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         except Exception:  # health: allow BLE001 -- auto-pause is best-effort
             logger.debug("[Discord] music auto-pause failed (guild=%d)", guild_id)
 
+    async def _announce_music_track(self, guild_id: int, track: dict) -> bool:
+        """Speak "Now playing ..." over the new track (the mixer ducks the
+        music for speech). Best-effort: no-op without a mixer, while Hermes
+        is already speaking, for a repeat of the last announced track (loop
+        replays), or when ``discord.voice_fx.music_announce_enabled`` is off.
+        """
+        cfg = getattr(self, "_voice_fx_cfg", {}) or {}
+        if not cfg.get("music_announce_enabled", True):
+            return False
+        mixer = (getattr(self, "_voice_mixers", {}) or {}).get(guild_id)
+        if mixer is None or getattr(mixer, "speech_active", False):
+            return False
+        title = str(track.get("title") or "").strip()
+        if not title:
+            return False
+        url = str(track.get("url") or "")
+        announced = getattr(self, "_music_announced", None)
+        if announced is None:
+            announced = self._music_announced = {}
+        if url and announced.get(guild_id) == url:
+            return False
+        name = None
+        if track.get("requested_by"):
+            name = self._music_requester_name(guild_id, track.get("requested_by"))
+        if name and name != "someone":
+            text = t("gateway.music.announce_now_playing_by", title=title, name=name)
+        else:
+            text = t("gateway.music.announce_now_playing", title=title)
+        try:
+            pcm = await asyncio.to_thread(self._synth_speech_pcm, text)
+        except Exception as e:  # health: allow BLE001 -- announcement failures must never affect playback
+            logger.debug("[Discord] music track announce failed: %s", e)
+            return False
+        if not pcm:
+            return False
+        # Re-check: a reply may have started speaking while TTS synthesised.
+        if getattr(mixer, "speech_active", False):
+            return False
+        mixer.play_speech(
+            self._lead_silence_bytes() + pcm,
+            gain=float(cfg.get("speech_gain", 1.0)),
+        )
+        if url:
+            announced[guild_id] = url
+        self._reset_voice_timeout(guild_id)
+        return True
+
+    @staticmethod
+    def _synth_speech_pcm(text: str) -> Optional[bytes]:
+        """TTS ``text`` to a temp file and decode it to mixer PCM (sync;
+        runs in a worker thread). None on any failure. Temp files removed."""
+        import uuid as _uuid
+        audio_path = os.path.join(
+            tempfile.gettempdir(), "hermes_voice", f"announce_{_uuid.uuid4().hex[:12]}.mp3",
+        )
+        os.makedirs(os.path.dirname(audio_path), exist_ok=True)
+        actual = audio_path
+        try:
+            from tools.tts_tool import text_to_speech_tool
+            result = json.loads(text_to_speech_tool(text=text, output_path=audio_path))
+            actual = result.get("file_path", audio_path)
+            if not result.get("success") or not os.path.isfile(actual):
+                return None
+            return _voice_mixer_module().decode_to_pcm(actual)
+        finally:
+            for p in {audio_path, actual}:
+                if p and os.path.isfile(p):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+
     def _on_music_state_change(self, guild_id: int, event: str = "", track=None,
                                error_code: Optional[str] = None) -> None:
         """MusicPlayer hook: schedule a panel refresh (and a skipped-track
@@ -3936,6 +4062,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 await refresh(guild_id)
             except Exception:  # health: allow BLE001 -- panel refresh is cosmetic
                 logger.debug("[Discord] music panel auto-refresh failed", exc_info=True)
+        if event == "track_started" and track:
+            try:
+                await self._announce_music_track(guild_id, track)
+            except Exception:  # health: allow BLE001 -- announcement is cosmetic; playback continues
+                logger.debug("[Discord] music announce failed", exc_info=True)
+            return
         if event != "track_skipped" or not track:
             return
         text_ch_id = (getattr(self, "_voice_text_channels", {}) or {}).get(guild_id)
@@ -3992,7 +4124,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return True
 
     async def play_music_for_user(self, guild_id: int, url: str, *, user_id: Any,
-                                  user_name: Optional[str] = None, channel=None) -> dict[str, Any]:
+                                  user_name: Optional[str] = None, channel=None,
+                                  play_next: bool = False) -> dict[str, Any]:
         """Panel/modal entry point: join the clicker's voice channel (binding the
         text channel for voice routing), then enqueue via the normal path."""
         user_vc = await self.get_user_voice_channel(guild_id, str(user_id))
@@ -4021,7 +4154,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return {"ok": False, "error_code": "join_failed"}
         elif not connected:
             return {"ok": False, "error_code": "not_in_voice"}
-        return await self.play_music_youtube(guild_id, url, requested_by=str(user_id))
+        return await self.play_music_youtube(
+            guild_id, url, requested_by=str(user_id), play_next=play_next)
 
     async def get_user_voice_channel(self, guild_id: int, user_id: str):
         """Return the voice channel the user is currently in, or None."""

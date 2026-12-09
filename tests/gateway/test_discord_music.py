@@ -7,6 +7,7 @@ ffmpeg producer is a fake subprocess streaming constant PCM from BytesIO.
 
 import contextlib
 import io
+import json
 import os
 import struct
 import sys
@@ -91,6 +92,61 @@ class TestNormalizeYouTubeUrl:
         with pytest.raises(mp.MusicPlaybackError) as exc:
             mp.normalize_youtube_url(raw)
         assert exc.value.code == code
+
+
+class TestSearchTracks:
+    def test_search_maps_entries_and_caps(self, monkeypatch):
+        captured = {}
+
+        class _FakeYDL:
+            def __init__(self, opts):
+                captured["opts"] = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def extract_info(self, url, download=False):
+                captured["url"] = url
+                return {"entries": [
+                    {"id": "abc123", "title": "Song A", "duration": 65},
+                    {"title": "Song B", "webpage_url": "https://www.youtube.com/watch?v=b",
+                     "duration": 187},
+                    {"title": "Song C"},
+                ]}
+
+        fake = SimpleNamespace(YoutubeDL=_FakeYDL)
+        monkeypatch.setattr(mp, "_import_ytdlp", lambda: fake)
+        tracks = mp.search_tracks("some song", limit=2)
+        assert captured["url"] == "ytsearch2:some song"
+        assert captured["opts"]["extract_flat"] is True
+        assert [(t.title, t.url, t.duration) for t in tracks] == [
+            ("Song A", "https://www.youtube.com/watch?v=abc123", 65.0),
+            ("Song B", "https://www.youtube.com/watch?v=b", 187.0),
+        ]
+
+    def test_search_empty_query_and_no_entries(self, monkeypatch):
+        monkeypatch.setattr(mp, "_import_ytdlp", lambda: SimpleNamespace(YoutubeDL=object))
+        assert mp.search_tracks("   ") == []
+
+        class _EmptyYDL:
+            def __init__(self, opts=None):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def extract_info(self, url, download=False):
+                return {"entries": []}
+
+        monkeypatch.setattr(mp, "_import_ytdlp",
+                            lambda: SimpleNamespace(YoutubeDL=_EmptyYDL))
+        assert mp.search_tracks("nothing matches") == []
 
 
 # =====================================================================
@@ -335,6 +391,52 @@ class TestMusicPlayer:
         await player.stop()
 
     @pytest.mark.asyncio
+    async def test_play_next_move_and_persistence(self, fake_player_env, tmp_path):
+        _player, adapter = fake_player_env
+        state = tmp_path / "music" / "111.json"
+        player = mp.MusicPlayer(adapter, 111, state_path=state)
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await player.enqueue("https://www.youtube.com/watch?v=bbb")
+        await player.enqueue("https://www.youtube.com/watch?v=ccc")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        nxt = await player.enqueue("https://www.youtube.com/watch?v=ddd", at_front=True)
+        assert nxt["status"] == "queued" and nxt["position"] == 1
+        assert [t["title"] for t in player.snapshot()["queue"]] == [
+            "Song ddd", "Song bbb", "Song ccc"]
+        moved = player.move(3, 1)
+        assert moved["title"] == "Song ccc"
+        assert moved["from_position"] == 3 and moved["to_position"] == 1
+        assert [t["title"] for t in player.snapshot()["queue"]] == [
+            "Song ccc", "Song ddd", "Song bbb"]
+        for bad in ((0, 1), (1, 0), (1, 99), (99, 1)):
+            with pytest.raises(mp.MusicPlaybackError) as exc:
+                player.move(*bad)
+            assert exc.value.code == "invalid_position"
+        player.set_volume(0.42)
+        player.set_loop("queue")
+
+        # A fresh player on the same state file restores order + settings;
+        # the interrupted current track lands at the head of the queue.
+        restored = mp.MusicPlayer(adapter, 111, state_path=state)
+        snap = restored.snapshot()
+        assert snap["current"] is None
+        assert [t["title"] for t in snap["queue"]] == [
+            "Song aaa", "Song ccc", "Song ddd", "Song bbb"]
+        assert snap["volume"] == 0.42 and snap["loop_mode"] == "queue"
+
+        await player.stop()
+        # Resume on the restored player starts playback at the queue head.
+        assert restored.resume()["ok"] is True
+        await async_wait_until(lambda: restored.current
+                               and restored.current.title == "Song aaa",
+                               what="restored queue resumes at head")
+        await restored.stop()
+        # stop() persisted the cleared state.
+        fresh = mp.MusicPlayer(adapter, 111, state_path=state)
+        assert fresh.snapshot()["queue"] == [] and fresh.snapshot()["current"] is None
+
+    @pytest.mark.asyncio
     async def test_unloadable_track_is_skipped_and_recorded(self, fake_player_env, monkeypatch):
         player, adapter = fake_player_env
         def _resolve(url):
@@ -454,6 +556,13 @@ def _make_music_adapter():
     adapter.music_shuffle = MagicMock(return_value={"ok": True, "count": 3})
     adapter.music_remove = MagicMock(return_value={"ok": True, "title": "Song B", "position": 1})
     adapter.music_clear = MagicMock(return_value={"ok": True, "cleared": 2})
+    adapter.music_move = MagicMock(return_value={
+        "ok": True, "title": "Song B", "from_position": 2, "to_position": 1})
+    adapter.search_music = AsyncMock(return_value={"ok": True, "results": [
+        {"title": "Top Hit", "url": "https://www.youtube.com/watch?v=top",
+         "duration": 200, "requested_by": None},
+        {"title": "Second Hit", "url": "https://www.youtube.com/watch?v=two",
+         "duration": 61, "requested_by": None}]})
     return adapter
 
 
@@ -546,11 +655,54 @@ class TestMusicCommand:
         assert "Loop mode must be" in result
 
     @pytest.mark.asyncio
-    async def test_unknown_verb_shows_usage(self, runner):
+    async def test_bare_terms_search_and_play_top_match(self, runner):
         adapter = _make_music_adapter()
-        event = _make_music_event("/music frobnicate")
+        event = _make_music_event("/music never gonna give you up")
         self._wire(runner, event, adapter)
-        assert "/music <youtube url>" in await runner._handle_music_command(event)
+        result = await runner._handle_music_command(event)
+        assert "Song A" in result
+        adapter.search_music.assert_awaited_once_with("never gonna give you up")
+        args, kwargs = adapter.play_music_youtube.await_args
+        assert args[1] == "https://www.youtube.com/watch?v=top"
+        assert kwargs["play_next"] is False
+
+    @pytest.mark.asyncio
+    async def test_play_without_argument_shows_usage(self, runner):
+        adapter = _make_music_adapter()
+        event = _make_music_event("/music play")
+        self._wire(runner, event, adapter)
+        assert "Usage:" in await runner._handle_music_command(event)
+
+    @pytest.mark.asyncio
+    async def test_search_next_move(self, runner):
+        adapter = _make_music_adapter()
+        event = _make_music_event("/music search jazz")
+        self._wire(runner, event, adapter)
+        listed = await runner._handle_music_command(event)
+        assert "Top Hit" in listed and "Second Hit" in listed and "3:20" in listed
+
+        adapter.play_music_youtube = AsyncMock(return_value={
+            "ok": True, "status": "queued", "added": 1, "title": "Top Hit",
+            "position": 1, "queue_depth": 3})
+        event = _make_music_event("/music next lofi beats")
+        result = await runner._handle_music_command(event)
+        assert "Up next" in result and "Top Hit" in result
+        _args, kwargs = adapter.play_music_youtube.await_args
+        assert kwargs["play_next"] is True
+
+        event = _make_music_event("/music move 2 1")
+        result = await runner._handle_music_command(event)
+        assert "Moved" in result and "#2" in result and "#1" in result
+        assert adapter.music_move.call_args.args == (111, 2, 1)
+
+        event = _make_music_event("/music move bogus")
+        result = await runner._handle_music_command(event)
+        assert "queue position" in result.lower()
+
+        adapter.search_music = AsyncMock(return_value={"ok": True, "results": []})
+        event = _make_music_event("/music play zzzznope")
+        result = await runner._handle_music_command(event)
+        assert "No matches" in result
 
     @pytest.mark.asyncio
     async def test_error_code_mapping(self, runner):
@@ -559,7 +711,7 @@ class TestMusicCommand:
             return_value={"ok": False, "error_code": "not_youtube"})
         event = _make_music_event("/music https://vimeo.com/1")
         self._wire(runner, event, adapter)
-        assert "only plays YouTube URLs" in await runner._handle_music_command(event)
+        assert "search by name" in await runner._handle_music_command(event)
 
     def test_music_registered_as_plain_command(self, runner):
         from hermes_cli.commands import resolve_command
@@ -652,6 +804,9 @@ def _make_panel_adapter(allowed=True):
     adapter.leave_voice_channel = AsyncMock()
     adapter.play_music_for_user = AsyncMock(return_value={
         "ok": True, "status": "playing", "added": 1, "title": "Song A", "position": 0})
+    adapter.search_music = AsyncMock(return_value={"ok": True, "results": [
+        {"title": "Top Hit", "url": "https://www.youtube.com/watch?v=top", "duration": 200},
+        {"title": "Second Hit", "url": "https://www.youtube.com/watch?v=two", "duration": 61}]})
     return adapter
 
 
@@ -717,6 +872,54 @@ class TestMusicPanel:
         args, kwargs = adapter.play_music_for_user.await_args
         assert args[1] == "https://www.youtube.com/watch?v=abc"
         assert kwargs["user_id"] == 1
+
+    @pytest.mark.asyncio
+    async def test_search_and_next_buttons_open_modals(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:search").callback(interaction)
+        search_modal = interaction.response.send_modal.await_args.args[0]
+        assert isinstance(search_modal, panel_mod.MusicSearchModal)
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:next").callback(interaction)
+        next_modal = interaction.response.send_modal.await_args.args[0]
+        assert next_modal._play_next is True
+
+    @pytest.mark.asyncio
+    async def test_search_modal_picker_plays_chosen_track(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        modal = panel_mod.MusicSearchModal(adapter, view)
+        modal.query_input._value = "jazz"
+        interaction = _make_panel_interaction()
+        await modal.on_submit(interaction)
+        adapter.search_music.assert_awaited_once_with("jazz")
+        picker = interaction.response.send_message.await_args.kwargs["view"]
+        assert isinstance(picker, panel_mod.MusicSearchView)
+        select = picker.children[0]
+        assert [o.value for o in select.options] == [
+            "https://www.youtube.com/watch?v=top",
+            "https://www.youtube.com/watch?v=two"]
+
+        interaction2 = _make_panel_interaction()
+        interaction2.data = {"values": ["https://www.youtube.com/watch?v=two"]}
+        await select.callback(interaction2)
+        adapter.play_music_for_user.assert_awaited_once()
+        args, kwargs = adapter.play_music_for_user.await_args
+        assert args[0] == 111 and args[1] == "https://www.youtube.com/watch?v=two"
+        assert kwargs["user_id"] == 1
+
+    @pytest.mark.asyncio
+    async def test_next_modal_submit_plays_next(self, panel_mod):
+        adapter = _make_panel_adapter()
+        modal = panel_mod.MusicUrlModal(adapter, play_next=True)
+        modal.url_input._value = "https://www.youtube.com/watch?v=abc"
+        interaction = _make_panel_interaction()
+        await modal.on_submit(interaction)
+        _args, kwargs = adapter.play_music_for_user.await_args
+        assert kwargs["play_next"] is True
 
     def test_panel_embed_shows_now_playing(self, panel_mod):
         embed = panel_mod.build_music_panel_embed(_make_panel_adapter(), 111)
@@ -850,3 +1053,63 @@ class TestMusicAdapterTier1:
         adapter._pause_music_if_voice_empty(111)
         assert player.paused is True
         mixer.set_music_paused.assert_called_with(True)
+
+
+class TestMusicAnnounce:
+    def _make_announce_adapter(self, mixer, *, speech_active=False):
+        base = TestMusicAdapterTier1()
+        adapter = base._make_adapter(SimpleNamespace(), members=[])
+        mixer.speech_active = speech_active
+        adapter._voice_mixers = {111: mixer}
+        adapter._voice_fx_cfg = {"music_announce_enabled": True, "speech_gain": 1.0,
+                                 "lead_silence_ms": 0}
+        adapter._voice_timeout_tasks = {}
+        adapter._reset_voice_timeout = MagicMock()
+        adapter._music_announced = {}
+        return adapter
+
+    @staticmethod
+    def _fake_tts(monkeypatch, tmp_path):
+        import tools.tts_tool as tts_mod
+
+        def _fake(text=None, output_path=None, **kwargs):
+            assert text and "Song A" in text
+            path = output_path or str(tmp_path / "tts.mp3")
+            with open(path, "wb") as fh:
+                fh.write(b"fake-mp3")
+            return json.dumps({"success": True, "file_path": path})
+
+        monkeypatch.setattr(tts_mod, "text_to_speech_tool", _fake)
+        from plugins.platforms.discord.adapter import _voice_mixer_module
+        monkeypatch.setattr(_voice_mixer_module(), "decode_to_pcm",
+                            lambda path, **kw: b"pcm-bytes")
+
+    @pytest.mark.asyncio
+    async def test_announce_speaks_track_then_dedupes(self, monkeypatch, tmp_path):
+        self._fake_tts(monkeypatch, tmp_path)
+        mixer = MagicMock()
+        adapter = self._make_announce_adapter(mixer)
+        track = {"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
+                 "requested_by": "42"}
+        assert await adapter._announce_music_track(111, track) is True
+        mixer.play_speech.assert_called_once()
+        assert mixer.play_speech.call_args.args[0].endswith(b"pcm-bytes")
+        # Loop replay of the same track is not re-announced.
+        assert await adapter._announce_music_track(111, track) is False
+        assert mixer.play_speech.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_announce_skips_when_disabled_or_already_speaking(self, monkeypatch, tmp_path):
+        self._fake_tts(monkeypatch, tmp_path)
+        track = {"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
+                 "requested_by": None}
+        mixer = MagicMock()
+        adapter = self._make_announce_adapter(mixer)
+        adapter._voice_fx_cfg["music_announce_enabled"] = False
+        assert await adapter._announce_music_track(111, track) is False
+        mixer.play_speech.assert_not_called()
+
+        mixer2 = MagicMock()
+        adapter2 = self._make_announce_adapter(mixer2, speech_active=True)
+        assert await adapter2._announce_music_track(111, track) is False
+        mixer2.play_speech.assert_not_called()

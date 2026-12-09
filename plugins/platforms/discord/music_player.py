@@ -7,15 +7,19 @@ child: link validation, yt-dlp stream resolution (in a worker thread), the
 ffmpeg producer decoding to 48 kHz stereo PCM, and the queue/supervisor that
 advances tracks. The adapter is duck-typed (``_voice_mixers`` dict plus the
 voice-timeout hooks) so this module stays importable without a live gateway.
-Only YouTube URLs are accepted — no local files, no search queries.
+YouTube URLs and search queries (resolved to YouTube matches) are accepted —
+no local files. When constructed with ``state_path``, the queue/volume/loop
+mode persist to that JSON file so they survive gateway restarts.
 """
 
 import asyncio
 import contextlib
+import json
 import logging
 import random
 import subprocess
 import time
+from pathlib import Path
 from collections import deque
 from dataclasses import dataclass, replace
 from typing import Any, Optional
@@ -57,6 +61,22 @@ class Track:
     def to_dict(self) -> dict[str, Any]:
         return {"title": self.title, "url": self.url, "duration": self.duration,
                 "requested_by": self.requested_by}
+
+    @classmethod
+    def from_state(cls, data: Any):
+        """Rebuild a track from a persisted dict; None when unusable."""
+        if not isinstance(data, dict):
+            return None
+        url = data.get("url")
+        if not isinstance(url, str) or not url.strip():
+            return None
+        duration = data.get("duration")
+        return cls(
+            title=str(data.get("title") or "Unknown title"),
+            url=url.strip(),
+            duration=float(duration) if isinstance(duration, (int, float)) else None,
+            requested_by=str(data["requested_by"]) if data.get("requested_by") else None,
+        )
 
 
 def _youtube_video_id(host: str, path: str, query: dict[str, list[str]]) -> str:
@@ -173,6 +193,35 @@ def extract_playlist_tracks(url: str, *, limit: int = MAX_PLAYLIST_TRACKS) -> li
     return tracks
 
 
+def search_tracks(query: str, *, limit: int = 5) -> list[Track]:
+    """Resolve a free-text search to the top ``limit`` YouTube matches (flat
+    extraction, no download). Returns [] when nothing matches."""
+    text = " ".join((query or "").split()).strip()
+    if not text:
+        return []
+    ytdlp = _import_ytdlp()
+    try:
+        with ytdlp.YoutubeDL(_yt_opts(noplaylist=False, extract_flat=True)) as ydl:
+            info = ydl.extract_info(f"ytsearch{max(1, int(limit))}:{text}", download=False)
+    except MusicPlaybackError:
+        raise
+    except Exception as e:
+        raise MusicPlaybackError("extract_failed") from e
+    tracks: list[Track] = []
+    for entry in (info or {}).get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        webpage = entry.get("webpage_url")
+        if not webpage and entry.get("id"):
+            webpage = f"https://www.youtube.com/watch?v={entry['id']}"
+        if not webpage:
+            continue
+        tracks.append(_track_from_info(entry, str(webpage)))
+        if len(tracks) >= max(1, int(limit)):
+            break
+    return tracks
+
+
 def resolve_stream_url(url: str) -> str:
     """Resolve a fresh direct audio stream URL for ffmpeg (runs in a worker thread)."""
     ytdlp = _import_ytdlp()
@@ -209,7 +258,8 @@ def build_ffmpeg_argv(ffmpeg: str, stream_url: str) -> list[str]:
 class MusicPlayer:
     """Queue + supervisor for one guild; feeds the guild mixer's music child."""
 
-    def __init__(self, adapter: Any, guild_id: int, *, volume: float = 0.9):
+    def __init__(self, adapter: Any, guild_id: int, *, volume: float = 0.9,
+                 state_path: Optional[Any] = None):
         self._adapter = adapter
         self.guild_id = int(guild_id)
         self._queue: deque[Track] = deque()
@@ -225,6 +275,55 @@ class MusicPlayer:
         self._last_error_code: Optional[str] = None
         self.loop_mode = "off"
         self._last_skipped: Optional[dict[str, Any]] = None
+        self._state_path = Path(state_path) if state_path else None
+        if self._state_path is not None:
+            self._load_state()
+
+    # -- persistence ---------------------------------------------------------
+
+    def _load_state(self) -> None:
+        """Restore queue/volume/loop from ``state_path`` when present.
+
+        A track that was current at save time goes back to the head of the
+        queue (nothing is playing until someone resumes/plays), so playback
+        order survives a restart without auto-starting audio.
+        """
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        queue: deque[Track] = deque()
+        current = Track.from_state(data.get("current"))
+        if current is not None:
+            queue.append(current)
+        for item in data.get("queue") or []:
+            track = Track.from_state(item)
+            if track is not None and len(queue) < MAX_QUEUE:
+                queue.append(track)
+        self._queue = queue
+        volume = data.get("volume")
+        if isinstance(volume, (int, float)):
+            self.volume = max(0.0, min(1.0, float(volume)))
+        if data.get("loop_mode") in LOOP_MODES:
+            self.loop_mode = str(data["loop_mode"])
+
+    def _persist(self) -> None:
+        """Atomically snapshot queue/volume/loop to ``state_path`` (best-effort)."""
+        if self._state_path is None:
+            return
+        data = {"version": 1, "guild_id": self.guild_id,
+                "current": self.current.to_dict() if self.current else None,
+                "queue": [t.to_dict() for t in self._queue],
+                "volume": self.volume, "loop_mode": self.loop_mode}
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(self._state_path)
+        except (OSError, ValueError):
+            logger.debug("music state persist failed (guild=%s)", self.guild_id)
 
     # -- adapter seams -----------------------------------------------------
 
@@ -243,7 +342,9 @@ class MusicPlayer:
     def _notify_state_change(self, event: str, track: Optional[Track] = None, *,
                              error_code: Optional[str] = None) -> None:
         """Tell the adapter the queue/playback state changed (panel refresh,
-        skipped-track notices live there). Best-effort: never kill playback."""
+        skipped-track notices live there). Best-effort: never kill playback.
+        Every mutation funnels through here, so persistence hooks in first."""
+        self._persist()
         fn = getattr(self._adapter, "_on_music_state_change", None)
         if not callable(fn):
             return
@@ -254,8 +355,13 @@ class MusicPlayer:
 
     # -- queue operations --------------------------------------------------
 
-    async def enqueue(self, raw_url: str, *, requested_by: Optional[str] = None) -> dict[str, Any]:
+    async def enqueue(self, raw_url: str, *, requested_by: Optional[str] = None,
+                      at_front: bool = False) -> dict[str, Any]:
+        """Queue a link (or its playlist). ``at_front`` plays it next: the new
+        tracks jump ahead of everything already queued (the current track
+        still finishes). When idle, ``at_front`` just plays immediately."""
         normalized, is_playlist = normalize_youtube_url(raw_url)
+        inserted_front = False
         async with self._lock:
             queued = len(self._queue) + (1 if self.current else 0)
             if queued >= MAX_QUEUE:
@@ -271,14 +377,27 @@ class MusicPlayer:
                 tracks = [replace(track, requested_by=requested_by)]
             was_idle = self.current is None and (
                 self._supervisor is None or self._supervisor.done())
-            self._queue.extend(tracks)
+            pre_queue_empty = self.current is None and not self._queue
+            inserted_front = bool(at_front and not pre_queue_empty)
+            if inserted_front:
+                for track in reversed(tracks):
+                    self._queue.appendleft(track)
+            else:
+                self._queue.extend(tracks)
             if was_idle:
                 self._stop_requested = False
                 self._last_skipped = None
                 self._supervisor = asyncio.ensure_future(self._run())
         self._notify_state_change("queue_changed", tracks[0])
-        status = "queued" if self.current is not None or not was_idle else "playing"
-        position = 0 if status == "playing" else len(self._queue) - len(tracks) + 1
+        # "playing" only when this enqueue is what the supervisor pops first:
+        # an empty idle queue, or an at_front insert into an idle restored queue.
+        if was_idle and (pre_queue_empty or inserted_front):
+            status, position = "playing", 0
+        elif inserted_front:
+            status, position = "queued", 1
+        else:
+            status = "queued"
+            position = len(self._queue) - len(tracks) + 1
         return {"ok": True, "status": status, "added": len(tracks),
                 "title": tracks[0].title, "track": tracks[0].to_dict(),
                 "position": position, "queue_depth": len(self._queue)}
@@ -307,6 +426,15 @@ class MusicPlayer:
 
     def resume(self) -> dict[str, Any]:
         if self.current is None:
+            # Restored queue (e.g. after a gateway restart) with nothing
+            # loaded yet: resume starts the supervisor at the queue head.
+            if self._queue and (self._supervisor is None or self._supervisor.done()):
+                if self._mixer() is None:
+                    raise MusicPlaybackError("no_mixer")
+                self._stop_requested = False
+                self._supervisor = asyncio.ensure_future(self._run())
+                self._notify_state_change("queue_changed", self._queue[0])
+                return {"ok": True, "title": self._queue[0].title}
             raise MusicPlaybackError("nothing_playing")
         if not self.paused:
             return {"ok": True, "already": True, "title": self.current.title}
@@ -392,6 +520,23 @@ class MusicPlayer:
         self._notify_state_change("queue_changed", self.current)
         return {"ok": True, "title": track.title, "position": pos,
                 "track": track.to_dict()}
+
+    def move(self, from_position: int, to_position: int) -> dict[str, Any]:
+        """Move the 1-based queued track at ``from_position`` to ``to_position``
+        (current track excluded, like :meth:`remove`)."""
+        try:
+            src = int(from_position)
+            dst = int(to_position)
+        except (TypeError, ValueError):
+            raise MusicPlaybackError("invalid_position") from None
+        if not (1 <= src <= len(self._queue)) or not (1 <= dst <= len(self._queue)):
+            raise MusicPlaybackError("invalid_position")
+        track = self._queue[src - 1]
+        del self._queue[src - 1]
+        self._queue.insert(dst - 1, track)
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "title": track.title, "from_position": src,
+                "to_position": dst, "track": track.to_dict()}
 
     def clear_queue(self) -> dict[str, Any]:
         """Clear queued tracks only; the current track keeps playing."""

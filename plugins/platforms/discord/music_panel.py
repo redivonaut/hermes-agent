@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 _ERROR_CODES = {
     "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
     "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
-    "not_in_voice", "join_failed", "invalid_position", "bad_loop_mode",
+    "not_in_voice", "join_failed", "invalid_position", "bad_loop_mode", "no_results",
 }
 
 
@@ -174,6 +174,12 @@ class MusicPanelView(discord.ui.View):
         if await _gate(self._adapter, interaction):
             await interaction.response.send_modal(MusicUrlModal(self._adapter))
 
+    @discord.ui.button(label="Search", custom_id="music_panel:search",
+                       emoji="🔍", style=discord.ButtonStyle.primary)
+    async def search_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await _gate(self._adapter, interaction):
+            await interaction.response.send_modal(MusicSearchModal(self._adapter, self))
+
     @discord.ui.button(label="Skip", custom_id="music_panel:skip",
                        emoji="⏭️", style=discord.ButtonStyle.secondary)
     async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -255,6 +261,13 @@ class MusicPanelView(discord.ui.View):
             lambda gid: _maybe_await(self._adapter.music_clear(gid)),
             "gateway.music.cleared_queue")
 
+    @discord.ui.button(label="Play next", custom_id="music_panel:next",
+                       emoji="⏭️", style=discord.ButtonStyle.secondary)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await _gate(self._adapter, interaction):
+            await interaction.response.send_modal(
+                MusicUrlModal(self._adapter, play_next=True))
+
     @discord.ui.select(placeholder="Volume", custom_id="music_panel:volume", options=[
         discord.SelectOption(label="25%", value="25"),
         discord.SelectOption(label="50%", value="50"),
@@ -270,9 +283,12 @@ class MusicPanelView(discord.ui.View):
 
 
 class MusicUrlModal(discord.ui.Modal):
-    def __init__(self, adapter: Any):
-        super().__init__(title=t("platform.discord.music_panel.url_modal_title"))
+    def __init__(self, adapter: Any, *, play_next: bool = False):
+        title_key = ("platform.discord.music_panel.next_modal_title" if play_next
+                     else "platform.discord.music_panel.url_modal_title")
+        super().__init__(title=t(title_key))
         self._adapter = adapter
+        self._play_next = bool(play_next)
         self.url_input = discord.ui.TextInput(
             label=t("platform.discord.music_panel.url_label"),
             placeholder="https://www.youtube.com/watch?v=...",
@@ -290,20 +306,129 @@ class MusicUrlModal(discord.ui.Modal):
             guild_id, self.url_input.value.strip(),
             user_id=interaction.user.id,
             user_name=getattr(interaction.user, "display_name", None),
+            channel=interaction.channel,
+            play_next=self._play_next)
+        if not result.get("ok"):
+            await interaction.response.send_message(
+                error_text(result.get("error_code")), ephemeral=True)
+            return
+        reply = await _play_reply(result, play_next=self._play_next)
+        await interaction.response.send_message(reply, ephemeral=True)
+
+
+async def _play_reply(result: dict, *, play_next: bool = False) -> str:
+    """Ephemeral confirmation for a successful play/next enqueue."""
+    if result.get("status") == "playing":
+        reply = t("gateway.music.playing", title=result.get("title") or "?")
+    elif play_next:
+        reply = t("gateway.music.play_next", title=result.get("title") or "?")
+    else:
+        reply = t("gateway.music.queued", position=result.get("position", "?"),
+                  title=result.get("title") or "?")
+    added = int(result.get("added") or 1)
+    if added > 1:
+        reply += t("gateway.music.playlist_more", count=added - 1)
+    return reply
+
+
+class MusicSearchModal(discord.ui.Modal):
+    """Ask for a song name; on submit, offer the top matches in a select."""
+
+    def __init__(self, adapter: Any, panel_view: Any = None):
+        super().__init__(title=t("platform.discord.music_panel.search_modal_title"))
+        self._adapter = adapter
+        self._panel_view = panel_view
+        self.query_input = discord.ui.TextInput(
+            label=t("platform.discord.music_panel.search_label"),
+            placeholder=t("platform.discord.music_panel.search_placeholder"),
+            required=True,
+            style=discord.TextStyle.short,
+            max_length=200,
+        )
+        self.add_item(self.query_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await _gate(self._adapter, interaction):
+            return
+        query = self.query_input.value.strip()
+        search = getattr(self._adapter, "search_music", None)
+        if not callable(search) or not query:
+            await interaction.response.send_message(
+                error_text("no_results"), ephemeral=True)
+            return
+        try:
+            result = await _maybe_await(search(query))
+        except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
+            logger.debug("[Discord] music search action failed", exc_info=True)
+            result = {"ok": False, "error_code": "generic"}
+        if not result.get("ok"):
+            await interaction.response.send_message(
+                error_text(result.get("error_code")), ephemeral=True)
+            return
+        results = result.get("results") or []
+        if not results:
+            await interaction.response.send_message(
+                error_text("no_results"), ephemeral=True)
+            return
+        view = MusicSearchView(self._adapter, self._panel_view, results,
+                               guild_id=interaction.guild.id)
+        await interaction.response.send_message(
+            t("platform.discord.music_panel.search_pick"), view=view, ephemeral=True)
+
+
+class MusicSearchView(discord.ui.View):
+    """Ephemeral top-matches picker shown after a panel search."""
+
+    def __init__(self, adapter: Any, panel_view: Any, results: list[dict], *,
+                 guild_id: int):
+        super().__init__(timeout=180)
+        self._adapter = adapter
+        self._panel_view = panel_view
+        self._guild_id = int(guild_id)
+        options = []
+        for track in results[:5]:
+            label = str(track.get("title") or "?")[:100]
+            duration = _fmt_duration(track.get("duration"))
+            options.append(discord.SelectOption(
+                label=label, value=str(track.get("url") or ""), description=duration or None))
+        self.results_select = discord.ui.Select(
+            placeholder=t("platform.discord.music_panel.search_placeholder"),
+            options=options,
+        )
+        self.results_select.callback = self._on_select
+        self.add_item(self.results_select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if not await _gate(self._adapter, interaction):
+            return
+        values = (interaction.data or {}).get("values") or []
+        url = str(values[0]) if values else ""
+        if not url:
+            await interaction.response.send_message(
+                error_text("no_results"), ephemeral=True)
+            return
+        result = await self._adapter.play_music_for_user(
+            self._guild_id, url,
+            user_id=interaction.user.id,
+            user_name=getattr(interaction.user, "display_name", None),
             channel=interaction.channel)
         if not result.get("ok"):
             await interaction.response.send_message(
                 error_text(result.get("error_code")), ephemeral=True)
             return
-        if result.get("status") == "playing":
-            reply = t("gateway.music.playing", title=result.get("title") or "?")
-        else:
-            reply = t("gateway.music.queued", position=result.get("position", "?"),
-                      title=result.get("title") or "?")
-        added = int(result.get("added") or 1)
-        if added > 1:
-            reply += t("gateway.music.playlist_more", count=added - 1)
-        await interaction.response.send_message(reply, ephemeral=True)
+        await interaction.response.send_message(
+            await _play_reply(result), ephemeral=True)
+        # Retire the picker so it can't enqueue twice, then refresh the panel.
+        message = getattr(interaction, "message", None)
+        edit = getattr(message, "edit", None)
+        if callable(edit):
+            try:
+                await _maybe_await(edit(view=None))
+            except Exception:  # health: allow BLE001 -- picker retirement is cosmetic
+                logger.debug("[Discord] music search picker retire failed", exc_info=True)
+        refresh = getattr(self._panel_view, "refresh_guild", None) if self._panel_view else None
+        if callable(refresh):
+            await _maybe_await(refresh(self._guild_id))
 
 
 def build_music_panel_view(adapter: Any) -> MusicPanelView:

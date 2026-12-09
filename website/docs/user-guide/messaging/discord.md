@@ -863,6 +863,7 @@ discord:
     speech_gain: 1.0       # TTS / acknowledgement loudness
     music_gain: 0.9        # /music playback loudness (0.0–1.0); /music volume overrides per guild
     music_duck_gain: 0.15  # music loudness while the bot is speaking over it
+    music_announce_enabled: true  # speak "Now playing …" whenever a track starts (set false to silence)
     ack_enabled: true      # speak a short phrase before the first tool call of a turn
     ack_phrases:           # picked at random; set to [] to disable the spoken ack
       - "Let me look into that."
@@ -884,6 +885,10 @@ Notes:
 
 ```
 /music <youtube url>    Play now, or queue behind the current track (auto-joins your VC)
+/music <search terms>   Search YouTube by name and play the top match
+/music play <url|terms> Play a link or search terms (same as above)
+/music next <url|terms> Play a link or search terms next (after the current track)
+/music search <terms>   List the top YouTube matches for search terms
 /music skip             Skip the current track
 /music pause|resume     Pause / resume playback
 /music stop             Stop playback and clear the queue (bot stays in the VC)
@@ -892,6 +897,7 @@ Notes:
 /music loop [track|queue|off]  Loop the current track or the whole queue (no argument cycles)
 /music shuffle          Shuffle the queued tracks
 /music remove <n>       Remove queued track #n (1-based queue positions)
+/music move <from> <to> Move queued track #from to position #to
 /music clear            Clear queued tracks, keep the current track playing
 /music volume <0-100>   Set playback volume for this server
 /music leave            Stop playback and disconnect from the VC
@@ -900,12 +906,14 @@ Notes:
 
 Notes:
 
-- **YouTube links only** — watch, Shorts, Live, `youtu.be`, and `music.youtube.com` links (a watch link's `list=` is ignored; a playlist-only link queues its first 25 videos). The queue holds 50 tracks per server. `/music` works mid-turn (try skipping while the agent is busy).
+- **YouTube links or search terms** — watch, Shorts, Live, `youtu.be`, and `music.youtube.com` links (a watch link's `list=` is ignored; a playlist-only link queues its first 25 videos), or free text: `/music never gonna give you up` plays the top YouTube match, and `/music search <terms>` lists the top 5 matches first. Non-YouTube links are rejected with a hint to search by name instead. The queue holds 50 tracks per server. `/music` works mid-turn (try skipping while the agent is busy).
 - Setup: the bot needs **Connect + Speak** (see [Voice Mode](../features/voice-mode.md#1-discord-bot-permissions)) and `ffmpeg`; `yt-dlp` ships in the `discord` extra and lazy-installs on first use (`hermes pm install --extra discord`).
 - `/music` installs the voice mixer on the live connection if `voice_fx` never did, so music works without enabling the ambient bed/acks. Playback counts as activity for the inactivity timer.
 - Control is via the `/music` command only — there is no agent music tool, so spoken requests in the channel ("Hermes, skip this") are transcribed for the agent but don't drive playback. Use headphones: with room speakers, the bot's mic feed can pick up the music itself.
-- `/music panel` posts a persistent button panel (Play a link / Skip / Pause / Resume / Stop / Queue / Leave / Loop / Shuffle / Clear + volume dropdown); button clicks are gated to the same allowlist as slash commands, results are ephemeral, and the panel embed re-renders the now-playing state after each action and whenever a track starts or ends. Panels keep working across gateway restarts. (`remove` is slash-only.)
+- `/music panel` posts a persistent button panel (Play a link / Search / Skip / Pause / Resume / Stop / Queue / Leave / Loop / Shuffle / Clear / Play next + volume dropdown); button clicks are gated to the same allowlist as slash commands, results are ephemeral, and the panel embed re-renders the now-playing state after each action and whenever a track starts or ends. Panels keep working across gateway restarts. Search opens a modal and offers the top matches in a picker. (`remove`/`move` are slash-only.)
 - Queue lines show who requested each track. Playback is loudness-normalized (ffmpeg `loudnorm`, −16 LUFS) so quiet and loud uploads sit at one level. If the last human leaves the voice channel, music auto-pauses (it does not auto-resume — press Resume when you are back). A queued track that can't be loaded is skipped and announced in the bound text channel; the panel and `/music queue` keep a "last skipped" line. Loop applies only to tracks that finish naturally — skipping, or a load failure, always advances.
+- The queue, volume, and loop mode persist per server (`<HERMES_HOME>/discord-music/<guild>.json`) across gateway restarts — `/music resume` (or any play) picks up where things left off, with the interrupted track back at the head of the queue. `stop`/`leave` clear the saved state.
+- When a track starts, Hermes speaks "Now playing …" over it (the mixer ducks the music) using your configured TTS provider; set `discord.voice_fx.music_announce_enabled: false` to silence announcements. Announcements are skipped while Hermes is already speaking, and loop-track replays aren't re-announced.
 
 ## Forum Channels
 

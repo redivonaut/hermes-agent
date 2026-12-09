@@ -300,7 +300,7 @@ class GatewayVoiceMixin:
 
     # --- /music (YouTube playback in the bound Discord voice channel) ---
 
-    _MUSIC_VERBS = {"play", "skip", "pause", "resume", "stop", "queue", "now", "status", "volume", "leave", "panel", "loop", "shuffle", "remove", "clear"}
+    _MUSIC_VERBS = {"play", "next", "playnext", "search", "skip", "pause", "resume", "stop", "queue", "now", "status", "volume", "leave", "panel", "loop", "shuffle", "remove", "move", "clear"}
 
     @staticmethod
     async def _music_call(fn, *args, **kwargs):
@@ -314,7 +314,7 @@ class GatewayVoiceMixin:
         return t(f"gateway.music.error_{code}") if code in {
             "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
             "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
-            "invalid_position", "bad_loop_mode",
+            "invalid_position", "bad_loop_mode", "no_results",
         } else t("gateway.music.error_generic")
 
     @staticmethod
@@ -417,9 +417,9 @@ class GatewayVoiceMixin:
     def _parse_music_action(text: str, first: str, rest: str):
         if first in GatewayVoiceMixin._MUSIC_VERBS:
             return first, rest
-        if "://" in first or first.startswith(("www.", "youtube.", "youtu.be")):
-            return "play", text
-        return None
+        # Bare text plays: a URL plays that link, anything else is a search
+        # query whose top match plays (resolved in _music_play).
+        return "play", text
 
     async def _handle_music_control(self, event: MessageEvent, raw_args: str) -> str:
         """Handle /music [<youtube url>|skip|pause|resume|stop|queue|now|volume N|leave]."""
@@ -451,6 +451,10 @@ class GatewayVoiceMixin:
         action, arg = parsed
         handlers = {
             "play": self._music_play,
+            "next": functools.partial(self._music_play, play_next=True),
+            "playnext": functools.partial(self._music_play, play_next=True),
+            "search": self._music_search_action,
+            "move": self._music_move_action,
             "skip": self._music_skip,
             "pause": functools.partial(self._music_pause_resume, pause=True),
             "resume": functools.partial(self._music_pause_resume, pause=False),
@@ -468,18 +472,45 @@ class GatewayVoiceMixin:
         }
         return await handlers[action](event, adapter, guild_id, arg)
 
-    async def _music_play(self, event, adapter, guild_id, arg) -> str:
-        if not arg:
+    async def _music_resolve_url(self, adapter, arg: str):
+        """Playable URL for a play/next argument: the first token when it is
+        URL-like, else the top YouTube search match for the whole text.
+        Returns ``(url, None)`` or ``(None, user-facing reply)``."""
+        text = (arg or "").strip()
+        if not text:
+            return None, t("gateway.music.usage")
+        first = text.split()[0].strip("<>")
+        if "://" in first or first.lower().startswith(("www.", "youtube.", "youtu.be")):
+            return first, None
+        if not hasattr(adapter, "search_music"):
+            return None, t("gateway.music.unsupported")
+        result = await self._music_call(adapter.search_music, text)
+        if not isinstance(result, dict) or not result.get("ok"):
+            code = result.get("error_code") if isinstance(result, dict) else None
+            return None, self._music_error_reply(code)
+        results = result.get("results") or []
+        url = str(results[0].get("url") or "") if results else ""
+        if not url:
+            return None, t("gateway.music.error_no_results")
+        return url, None
+
+    async def _music_play(self, event, adapter, guild_id, arg, *, play_next: bool = False) -> str:
+        if not arg or not arg.strip():
             return t("gateway.music.usage")
+        url, error = await self._music_resolve_url(adapter, arg)
+        if error:
+            return error
         if error := await self._ensure_music_voice_connected(event, adapter, guild_id):
             return error
         result = await self._music_call(
-            adapter.play_music_youtube, guild_id, arg.split()[0],
-            requested_by=str(event.source.user_id))
+            adapter.play_music_youtube, guild_id, url,
+            requested_by=str(event.source.user_id), play_next=play_next)
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
         if result.get("status") == "playing":
             reply = t("gateway.music.playing", title=result.get("title") or "?")
+        elif play_next:
+            reply = t("gateway.music.play_next", title=result.get("title") or "?")
         else:
             reply = t("gateway.music.queued", position=result.get("position", "?"),
                       title=result.get("title") or "?")
@@ -487,6 +518,46 @@ class GatewayVoiceMixin:
         if added > 1:
             reply += t("gateway.music.playlist_more", count=added - 1)
         return reply
+
+    async def _music_search_action(self, event, adapter, guild_id, arg) -> str:
+        query = (arg or "").strip()
+        if not query:
+            return t("gateway.music.usage")
+        if not hasattr(adapter, "search_music"):
+            return t("gateway.music.unsupported")
+        result = await self._music_call(adapter.search_music, query)
+        if not isinstance(result, dict) or not result.get("ok"):
+            code = result.get("error_code") if isinstance(result, dict) else None
+            return self._music_error_reply(code)
+        results = result.get("results") or []
+        if not results:
+            return t("gateway.music.error_no_results")
+        lines = [t("gateway.music.search_header", query=query)]
+        for i, track in enumerate(results, 1):
+            line = t("gateway.music.queue_line", position=i, title=track.get("title") or "?")
+            dur = self._format_track_duration(track.get("duration"))
+            if dur:
+                line += f" ({dur})"
+            lines.append(line)
+        lines.append(t("gateway.music.search_hint"))
+        return "\n".join(lines)
+
+    async def _music_move_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_move"):
+            return t("gateway.music.unsupported")
+        parts = (arg or "").split()
+        try:
+            from_position, to_position = int(parts[0]), int(parts[1])
+        except (IndexError, ValueError):
+            return t("gateway.music.error_invalid_position")
+        if from_position < 1 or to_position < 1:
+            return t("gateway.music.error_invalid_position")
+        result = await self._music_call(adapter.music_move, guild_id, from_position, to_position)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.moved", title=result.get("title") or "?",
+                 from_position=result.get("from_position", from_position),
+                 to_position=result.get("to_position", to_position))
 
     async def _music_skip(self, event, adapter, guild_id, arg) -> str:
         result = await self._music_call(adapter.music_skip, guild_id)
