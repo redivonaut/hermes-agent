@@ -141,7 +141,7 @@ def _resolves_to_blocked_host(host: str) -> bool:
     executor = ThreadPoolExecutor(max_workers=1)
     try:
         infos = executor.submit(_lookup).result(timeout=2.0)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- DNS failure/timeout allows; the fetch itself will fail later
         return False
     finally:
         executor.shutdown(wait=False)
@@ -153,6 +153,18 @@ def _resolves_to_blocked_host(host: str) -> bool:
         if _ip_blocked(ip):
             return True
     return False
+
+
+def _normalize_spotify_url(path: str) -> tuple[str, bool]:
+    parts = [p for p in path.split("/") if p]
+    if parts and parts[0].startswith("intl-"):
+        parts = parts[1:]
+    if len(parts) >= 2 and parts[0] in ("track", "episode"):
+        return f"https://open.spotify.com/{parts[0]}/{parts[1]}", False
+    if len(parts) >= 2 and parts[0] in ("album", "playlist"):
+        # Expanding these needs Spotify embed-page scraping (removed).
+        raise MusicPlaybackError("unsupported_url")
+    raise MusicPlaybackError("bad_url")
 
 
 def normalize_media_url(raw: str) -> tuple[str, bool]:
@@ -192,15 +204,7 @@ def normalize_media_url(raw: str) -> tuple[str, bool]:
             return f"https://www.youtube.com/playlist?list={quote(playlist_id, safe='-_')}", True
         raise MusicPlaybackError("bad_url")
     if host in _SPOTIFY_HOSTS:
-        parts = [p for p in path.split("/") if p]
-        if parts and parts[0].startswith("intl-"):
-            parts = parts[1:]
-        if len(parts) >= 2 and parts[0] in ("track", "episode"):
-            return f"https://open.spotify.com/{parts[0]}/{parts[1]}", False
-        if len(parts) >= 2 and parts[0] in ("album", "playlist"):
-            # Expanding these needs Spotify embed-page scraping (removed).
-            raise MusicPlaybackError("unsupported_url")
-        raise MusicPlaybackError("bad_url")
+        return _normalize_spotify_url(path)
     if not path.strip("/"):
         raise MusicPlaybackError("unsupported_url")
     lowered = path.lower()
