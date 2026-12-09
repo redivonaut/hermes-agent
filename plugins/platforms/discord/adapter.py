@@ -82,6 +82,18 @@ def _is_music_panel_message(message) -> bool:
     return False
 
 
+def _presence_text(value, limit: int = 128) -> Optional[str]:
+    """Presence field text: single-line and byte-capped (Discord's 128-byte
+    activity field limits are in bytes, not characters)."""
+    text = " ".join(str(value or "").split())
+    if not text:
+        return None
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit].decode("utf-8", "ignore").strip() or None
+
+
 def _image_ext_from_content_type(content_type: str) -> str:
     """Attachment extension for a downloaded image (png unless jpeg/gif/webp is evident)."""
     if "jpeg" in content_type or "jpg" in content_type:
@@ -4199,41 +4211,85 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     except OSError:
                         pass
 
-    def _music_display_texts(self, guild_id: int) -> tuple[Optional[str], Optional[str]]:
-        """(voice-channel status, presence name) for the now-playing display.
+    @staticmethod
+    def _music_display_title(current: dict) -> str:
+        title = str(current.get("title") or "?")
+        # Display shares the spoken-title cleaning: no "(Official Video)".
+        cleaner = getattr(_music_player_module(), "_clean_search_title", None)
+        if callable(cleaner):
+            title = cleaner(title) or title
+        return title
+
+    def _music_display_presence(self, guild_id: int):
+        """(voice-channel status, presence activity kwargs, dedupe key).
 
         The channel status is per-guild; presence is bot-global, so when this
-        guild is idle the name falls back to another guild's current track.
-        """
+        guild is idle the presence falls back to another guild's current
+        track (status stays None there). Presence fields: name=title,
+        details=uploader (or title), state=requester, start/end timestamps
+        from position+duration (omitted while paused so Discord doesn't
+        count down a paused track), artwork/bot-avatar assets. The dedupe
+        key buckets position by 30s so lyric/tick refreshes don't resend
+        presence on every event."""
         snapshot = self.music_status(guild_id)
         current = snapshot.get("current")
         status_text: Optional[str] = None
-        presence_name: Optional[str] = None
         if current:
-            title = str(current.get("title") or "?")
-            # Display shares the spoken-title cleaning: no "(Official Video)".
-            cleaner = getattr(_music_player_module(), "_clean_search_title", None)
-            if callable(cleaner):
-                title = cleaner(title) or title
             prefix = "⏸ " if snapshot.get("paused") else "🎵 "
-            status_text = (prefix + title)[:500]
-            presence_name = title[:128]
-        if presence_name is None:
+            status_text = (prefix + self._music_display_title(current))[:500]
+        active = snapshot
+        if not current:
             for other_id, player in (getattr(self, "_music_players", {}) or {}).items():
                 if other_id == guild_id:
                     continue
                 try:
-                    other = player.snapshot().get("current")
+                    other_snapshot = player.snapshot()
                 except Exception:  # health: allow BLE001 -- display lookup is cosmetic
                     continue
-                if other:
-                    other_title = str(other.get("title") or "?")
-                    cleaner = getattr(_music_player_module(), "_clean_search_title", None)
-                    if callable(cleaner):
-                        other_title = cleaner(other_title) or other_title
-                    presence_name = other_title[:128]
+                if other_snapshot.get("current"):
+                    active = other_snapshot
+                    current = other_snapshot["current"]
                     break
-        return status_text, presence_name
+        if not current:
+            return None, None, None
+        name = _presence_text(self._music_display_title(current)) or "?"
+        paused = bool(active.get("paused"))
+        details = _presence_text(current.get("uploader")) or name
+        state_text = None
+        requested_by = current.get("requested_by_name")
+        if isinstance(requested_by, str) and requested_by.strip():
+            safe = requested_by.replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+            state_text = _presence_text(f"Requested by {safe}")
+        timestamps = {}
+        duration = current.get("duration")
+        position = active.get("position_seconds")
+        if (not paused and isinstance(duration, (int, float)) and duration > 0
+                and isinstance(position, (int, float)) and position >= 0):
+            start_ms = int((time.time() - min(float(position), float(duration))) * 1000)
+            timestamps = {"start": start_ms, "end": start_ms + int(float(duration) * 1000)}
+        assets: dict[str, str] = {}
+        thumbnail = current.get("thumbnail")
+        if isinstance(thumbnail, str) and thumbnail.startswith(("http://", "https://")):
+            assets["large_image"] = thumbnail
+            assets["large_text"] = name
+        bot_user = getattr(getattr(self, "_client", None), "user", None)
+        avatar_url = getattr(getattr(bot_user, "display_avatar", None), "url", None)
+        if isinstance(avatar_url, str) and avatar_url.startswith(("http://", "https://")):
+            assets["small_image"] = avatar_url
+            bot_label = _presence_text(getattr(bot_user, "display_name", None))
+            if bot_label:
+                assets["small_text"] = bot_label
+        kwargs: dict[str, Any] = {"name": name, "details": details}
+        if state_text:
+            kwargs["state"] = state_text
+        if timestamps:
+            kwargs["timestamps"] = timestamps
+        if assets:
+            kwargs["assets"] = assets
+        position_bucket = int(float(position) // 30) if timestamps else None
+        key = (name, details, state_text, assets.get("large_image"), paused,
+               duration if timestamps else None, position_bucket)
+        return status_text, kwargs, key
 
     async def _update_music_now_playing_display(
             self, guild_id: int, *, _force: bool = False) -> None:
@@ -4245,16 +4301,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         cfg = getattr(self, "_voice_fx_cfg", {}) or {}
         if not cfg.get("music_display_enabled", True):
             return
-        status_text, presence_name = self._music_display_texts(guild_id)
+        status_text, presence_kwargs, presence_key = self._music_display_presence(guild_id)
         client = getattr(self, "_client", None)
-        if client is not None and getattr(self, "_music_presence_name", None) != presence_name:
+        if client is not None and getattr(self, "_music_presence_key", None) != presence_key:
             try:
                 activity = None
-                if presence_name:
+                if presence_kwargs:
                     activity = discord.Activity(
-                        type=discord.ActivityType.listening, name=presence_name)
+                        type=discord.ActivityType.listening, **presence_kwargs)
                 await client.change_presence(activity=activity)
-                self._music_presence_name = presence_name
+                self._music_presence_key = presence_key
+                self._music_presence_name = (
+                    presence_kwargs.get("name") if presence_kwargs else None)
             except Exception:  # health: allow BLE001 -- presence is cosmetic; playback continues
                 logger.debug("[Discord] music presence update failed", exc_info=True)
         state = getattr(self, "_music_display_state", None)

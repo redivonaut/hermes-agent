@@ -1576,7 +1576,9 @@ class TestMusicNowPlayingDisplay:
             if state["title"] is not None:
                 current = {"title": state["title"],
                            "url": "https://www.youtube.com/watch?v=a",
-                           "duration": 187, "requested_by": None}
+                           "duration": 187, "requested_by": "42",
+                           "uploader": "The Artist",
+                           "thumbnail": "https://i.ytimg.com/vi/a/hqdefault.jpg"}
             return {"current": current, "paused": state["paused"], "volume": 0.9,
                     "loop_mode": "off", "last_skipped": None, "queue": [],
                     "last_error_code": None, "position_seconds": 0.0,
@@ -1587,6 +1589,11 @@ class TestMusicNowPlayingDisplay:
         adapter = base._make_adapter(player, members=[])
         adapter._client = MagicMock()
         adapter._client.change_presence = AsyncMock()
+        adapter._client.get_guild.return_value = MagicMock(
+            get_member=lambda uid: SimpleNamespace(display_name="Alice"))
+        adapter._client.user = SimpleNamespace(
+            display_name="Yamato",
+            display_avatar=SimpleNamespace(url="https://cdn.example/avatar.png"))
         channel = SimpleNamespace(edit=AsyncMock())
         adapter._voice_clients = {111: SimpleNamespace(channel=channel)}
         adapter._voice_fx_cfg = {}
@@ -1599,18 +1606,30 @@ class TestMusicNowPlayingDisplay:
         adapter, channel, state = self._make_display_adapter()
         await adapter._update_music_now_playing_display(111)
         channel.edit.assert_awaited_once_with(status="🎵 Song A")
-        assert adapter._client.change_presence.await_args.kwargs["activity"] is not None
+        activity = adapter._client.change_presence.await_args.kwargs["activity"]
+        assert activity is not None
         assert adapter._music_presence_name == "Song A"
+        # Expanded presence: uploader details, requester state, thumbnail
+        # artwork, and start/end timestamps spanning the track duration.
+        assert activity.name == "Song A"
+        assert activity.details == "The Artist"
+        assert activity.state == "Requested by Alice"
+        assert activity.assets["large_image"].startswith("https://i.ytimg.com/")
+        assert activity.assets["small_image"] == "https://cdn.example/avatar.png"
+        assert activity.timestamps["end"] - activity.timestamps["start"] == 187_000
 
-        # Unchanged state is deduped — no second channel edit.
+        # Unchanged state is deduped — no second channel edit or presence.
         await adapter._update_music_now_playing_display(111)
         assert channel.edit.await_count == 1
+        assert adapter._client.change_presence.await_count == 1
 
-        # Paused shows the pause marker (age the throttle window first).
+        # Paused shows the pause marker (age the throttle window first) and
+        # drops the timestamps so Discord doesn't count down a paused track.
         adapter._music_display_state[111]["edited_at"] = time.monotonic() - 60
         state["paused"] = True
         await adapter._update_music_now_playing_display(111)
         channel.edit.assert_awaited_with(status="⏸ Song A")
+        assert not adapter._client.change_presence.await_args.kwargs["activity"].timestamps
 
         # A rapid title change inside the throttle window is deferred, not sent.
         adapter._music_display_state[111]["edited_at"] = time.monotonic()
@@ -1635,6 +1654,24 @@ class TestMusicNowPlayingDisplay:
         await adapter._update_music_now_playing_display(111)
         channel.edit.assert_not_awaited()
         adapter._client.change_presence.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_presence_falls_back_to_other_guild_track(self):
+        adapter, channel, state = self._make_display_adapter()
+        state["title"] = None  # this guild is idle
+        adapter._music_players = {222: SimpleNamespace(snapshot=lambda: {
+            "current": {"title": "Other Song (Official Video)",
+                        "url": "https://www.youtube.com/watch?v=b",
+                        "duration": 90, "requested_by": None,
+                        "uploader": "Someone"},
+            "paused": False, "position_seconds": 10.0, "queue": []})}
+        await adapter._update_music_now_playing_display(111)
+        activity = adapter._client.change_presence.await_args.kwargs["activity"]
+        assert activity.name == "Other Song"
+        assert activity.details == "Someone"
+        assert activity.timestamps["end"] - activity.timestamps["start"] == 90_000
+        # The VC status line stays per-guild: idle here means no edit.
+        channel.edit.assert_not_awaited()
 
 
 class TestMusicPanelStaleSweep:
