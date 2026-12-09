@@ -259,7 +259,7 @@ class TestMusicPanel:
         modal.query_input._value = "jazz"
         interaction = _make_panel_interaction()
         await modal.on_submit(interaction)
-        adapter.search_music.assert_awaited_once_with("jazz")
+        adapter.search_music.assert_awaited_once_with("jazz", limit=25)
         picker = _reply_kwargs(interaction)["view"]
         assert isinstance(picker, panel_mod.MusicSearchView)
         select = picker.children[0]
@@ -274,6 +274,33 @@ class TestMusicPanel:
         args, kwargs = adapter.play_music_for_user.await_args
         assert args[0] == 111 and args[1] == "https://www.youtube.com/watch?v=two"
         assert kwargs["user_id"] == 1
+
+    @pytest.mark.asyncio
+    async def test_search_picker_paginates_results(self, panel_mod):
+        adapter = _make_panel_adapter()
+        results = [{"title": f"Song {i}",
+                    "url": f"https://www.youtube.com/watch?v={i}",
+                    "duration": 60 + i} for i in range(1, 13)]
+        picker = panel_mod.MusicSearchView(adapter, None, results, guild_id=111)
+        select = picker.children[0]
+        assert [o.label for o in select.options] == [f"Song {i}" for i in range(1, 6)]
+        prev = _panel_child(picker, "music_search:prev")
+        nxt = _panel_child(picker, "music_search:next")
+        assert prev.disabled is True and nxt.disabled is False
+
+        interaction = _make_panel_interaction()
+        interaction.response.edit_message = AsyncMock()
+        await nxt.callback(interaction)
+        assert [o.label for o in select.options] == [f"Song {i}" for i in range(6, 11)]
+        interaction.response.edit_message.assert_awaited_once()
+        assert prev.disabled is False and nxt.disabled is False
+
+        await nxt.callback(interaction)
+        assert [o.label for o in select.options] == ["Song 11", "Song 12"]
+        assert nxt.disabled is True and prev.disabled is False
+
+        await prev.callback(interaction)
+        assert select.options[0].label == "Song 6"
 
     @pytest.mark.asyncio
     async def test_next_modal_submit_plays_next(self, panel_mod):

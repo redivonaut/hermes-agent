@@ -1135,8 +1135,13 @@ async def _play_reply(result: dict, *, play_next: bool = False) -> str:
     return reply
 
 
+# Panel search fetches one batch of results and pages through it locally.
+_SEARCH_FETCH_LIMIT = 25
+_SEARCH_PAGE_SIZE = 5
+
+
 class MusicSearchModal(discord.ui.Modal):
-    """Ask for a song name; on submit, offer the top matches in a select."""
+    """Ask for a song name; on submit, offer the top matches in a picker."""
 
     def __init__(self, adapter: Any, panel_view: Any = None):
         super().__init__(title=t("platform.discord.music_panel.search_modal_title"))
@@ -1161,7 +1166,7 @@ class MusicSearchModal(discord.ui.Modal):
             await _reply_ephemeral(interaction, deferred, error_text("no_results"))
             return
         try:
-            result = await _maybe_await(search(query))
+            result = await _maybe_await(search(query, limit=_SEARCH_FETCH_LIMIT))
         except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
             logger.debug("[Discord] music search action failed", exc_info=True)
             result = {"ok": False, "error_code": "generic"}
@@ -1181,7 +1186,10 @@ class MusicSearchModal(discord.ui.Modal):
 
 
 class MusicSearchView(discord.ui.View):
-    """Ephemeral top-matches picker shown after a panel search."""
+    """Ephemeral top-matches picker shown after a panel search.
+
+    Results are fetched once (up to ``_SEARCH_FETCH_LIMIT``) and paged
+    locally, five per page, with Prev/Next buttons (hidden on one page)."""
 
     def __init__(self, adapter: Any, panel_view: Any, results: list[dict], *,
                  guild_id: int):
@@ -1189,18 +1197,69 @@ class MusicSearchView(discord.ui.View):
         self._adapter = adapter
         self._panel_view = panel_view
         self._guild_id = int(guild_id)
-        options = []
-        for track in results[:5]:
-            label = str(track.get("title") or "?")[:100]
-            duration = _fmt_duration(track.get("duration"))
-            options.append(discord.SelectOption(
-                label=label, value=str(track.get("url") or ""), description=duration or None))
+        self._results = list(results)[:_SEARCH_FETCH_LIMIT]
+        self._page = 0
         self.results_select = discord.ui.Select(
             placeholder=t("platform.discord.music_panel.search_placeholder"),
-            options=options,
+            options=[],
         )
         self.results_select.callback = self._on_select
+        self.results_select.row = 0
         self.add_item(self.results_select)
+        self._prev_btn = discord.ui.Button(
+            label="Prev", emoji="◀️", style=discord.ButtonStyle.secondary,
+            custom_id="music_search:prev", row=1)
+        self._prev_btn.callback = self._on_prev
+        self._next_btn = discord.ui.Button(
+            label="Next", emoji="▶️", style=discord.ButtonStyle.secondary,
+            custom_id="music_search:next", row=1)
+        self._next_btn.callback = self._on_next
+        self._sync()
+
+    def _pages(self) -> int:
+        return max(1, (len(self._results) + _SEARCH_PAGE_SIZE - 1) // _SEARCH_PAGE_SIZE)
+
+    def _sync(self) -> None:
+        pages = self._pages()
+        self._page = min(max(0, self._page), pages - 1)
+        start = self._page * _SEARCH_PAGE_SIZE
+        self.results_select.options = [
+            discord.SelectOption(
+                label=str(track.get("title") or "?")[:100],
+                value=str(track.get("url") or ""),
+                description=_fmt_duration(track.get("duration")) or None)
+            for track in self._results[start:start + _SEARCH_PAGE_SIZE]
+            if isinstance(track, dict)]
+        if pages > 1:
+            self.results_select.placeholder = t(
+                "platform.discord.music_panel.search_paging",
+                page=self._page + 1, pages=pages)
+        self._prev_btn.disabled = self._page == 0
+        self._next_btn.disabled = self._page >= pages - 1
+        for button in (self._prev_btn, self._next_btn):
+            if pages > 1 and button not in self.children:
+                self.add_item(button)
+            elif pages <= 1 and button in self.children:
+                self.remove_item(button)
+
+    async def _turn_page(self, interaction: discord.Interaction, delta: int) -> None:
+        if not await _gate(self._adapter, interaction):
+            return
+        new_page = min(max(0, self._page + delta), self._pages() - 1)
+        if new_page == self._page:
+            return
+        self._page = new_page
+        self._sync()
+        try:
+            await interaction.response.edit_message(view=self)
+        except Exception:  # health: allow BLE001 -- paging is cosmetic; picker stays usable
+            logger.debug("[Discord] music search paging failed", exc_info=True)
+
+    async def _on_prev(self, interaction: discord.Interaction) -> None:
+        await self._turn_page(interaction, -1)
+
+    async def _on_next(self, interaction: discord.Interaction) -> None:
+        await self._turn_page(interaction, 1)
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         if not await _gate(self._adapter, interaction):

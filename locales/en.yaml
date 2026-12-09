@@ -1409,6 +1409,7 @@ platform:
       search_modal_title: "Search YouTube"
       search_label: "Song name or keywords"
       search_placeholder: "Pick a match…"
+      search_paging: "Page {page}/{pages} — pick a match…"
       search_pick: "🔍 Pick a track to play:"
       loop_line: "🔁 Loop: {mode}"
       progress_line: "⏱ {position} / {duration} · {remaining} left"
