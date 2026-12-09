@@ -24,6 +24,7 @@ _DISCORD_DIR = os.path.join(
 if _DISCORD_DIR not in sys.path:
     sys.path.insert(0, _DISCORD_DIR)
 
+import music_lyrics as ml
 import music_player as mp
 from tests.waiting import async_wait_until, wait_until
 
@@ -171,21 +172,21 @@ class TestSpotifyAndLyricsHelpers:
         vtt = ("WEBVTT\n\n00:00.000 --> 00:02.000\nHello <b>wor</b>ld\n\n"
                "00:02.000 --> 00:04.000\nHello world again\n\n"
                "00:04.000 --> 00:06.000\nSame line\n\n00:06.000 --> 00:08.000\nSame line\n")
-        assert mp._parse_vtt_text(vtt) == "Hello world again\nSame line"
-        assert mp._strip_synced_timestamps("[00:01.00]Sing <00:02.00>loud") == "Sing loud"
+        assert ml._parse_vtt_text(vtt) == "Hello world again\nSame line"
+        assert ml._strip_synced_timestamps("[00:01.00]Sing <00:02.00>loud") == "Sing loud"
 
     def test_timed_lyrics_parsers_and_window(self):
         lrc = "[00:01.00]First line\n[00:05.50]Second <b>line</b>\n[00:09.00]\n[00:12.25]Fourth"
-        lines = mp.parse_synced_lyrics(lrc)
+        lines = ml.parse_synced_lyrics(lrc)
         assert lines == [(1.0, "First line"), (5.5, "Second line"), (9.0, "♪"), (12.25, "Fourth")]
         vtt = ("WEBVTT\n\n00:01.000 --> 00:03.000\nHello\n\n"
                "00:03.000 --> 00:05.000\nHello world\n\n00:05.000 --> 00:07.000\nNext line\n")
-        assert mp.parse_vtt_timed(vtt) == [(1.0, "Hello world"), (5.0, "Next line")]
-        assert mp.synced_lyric_window(lines, 6.0) == [
+        assert ml.parse_vtt_timed(vtt) == [(1.0, "Hello world"), (5.0, "Next line")]
+        assert ml.synced_lyric_window(lines, 6.0) == [
             ("First line", False), ("Second line", True), ("♪", False), ("Fourth", False)]
-        early = mp.synced_lyric_window(lines, 0.0)
+        early = ml.synced_lyric_window(lines, 0.0)
         assert early and all(not current for _, current in early)
-        assert mp.synced_lyric_window([], 3.0) == []
+        assert ml.synced_lyric_window([], 3.0) == []
 
     def test_fetch_lyrics_falls_back_to_lrclib(self, monkeypatch):
         monkeypatch.setattr(mp, "_fetch_youtube_subtitles", lambda track: None)

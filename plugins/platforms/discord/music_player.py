@@ -38,6 +38,13 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
+try:
+    from music_lyrics import (_parse_vtt_text, _strip_synced_timestamps,
+                              _synced_window, parse_synced_lyrics, parse_vtt_timed)
+except ImportError:  # package-relative load (same fallback as the adapter)
+    from .music_lyrics import (_parse_vtt_text, _strip_synced_timestamps,
+                               _synced_window, parse_synced_lyrics, parse_vtt_timed)
+
 logger = logging.getLogger(__name__)
 
 MAX_QUEUE = 50
@@ -528,115 +535,6 @@ def related_tracks(seed: Track, exclude_urls: Any = None, *, limit: int = AUTOPL
     return out
 
 
-def _parse_vtt_text(text: str) -> str:
-    """Plain lines from a WebVTT subtitle body (rolling auto-captions merged)."""
-    out: list[str] = []
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line or line == "WEBVTT" or "-->" in line:
-            continue
-        if line.startswith(("Kind:", "Language:")):
-            continue  # YouTube auto-caption header cues
-        line = re.sub(r"<[^>]+>", "", line).strip()
-        if not line:
-            continue
-        if out and line == out[-1]:
-            continue
-        if out and line.startswith(out[-1]) and len(out[-1]) >= 4:
-            out[-1] = line
-            continue
-        out.append(line)
-    return "\n".join(out)
-
-
-def _strip_synced_timestamps(text: str) -> str:
-    """Strip LRC/VTT timing tags from synced lyrics, keeping the words."""
-    cleaned = re.sub(r"\[[^\]]*\]", "", text or "")
-    cleaned = re.sub(r"<[^>]+>", "", cleaned)
-    lines = [" ".join(line.split()) for line in cleaned.splitlines()]
-    return "\n".join(line for line in lines if line)
-
-
-_LRC_TIMESTAMP = re.compile(r"\[(\d+):(\d{1,2})(?:[.:](\d{1,3}))?\]")
-_VTT_TIMING = re.compile(r"(?:(\d+):)?(\d{1,2}):(\d{2})[.:](\d{3})\s*-->")
-
-
-def parse_synced_lyrics(text: str) -> list[tuple[float, str]]:
-    """Timed (seconds, line) pairs from LRCLIB syncedLyrics (LRC format).
-
-    A line may carry several timestamps (repeated passages); empty bodies
-    are instrumental breaks and render as ♪."""
-    out: list[tuple[float, str]] = []
-    for raw in (text or "").splitlines():
-        stamps = list(_LRC_TIMESTAMP.finditer(raw))
-        if not stamps:
-            continue
-        body = re.sub(r"<[^>]+>", "", _LRC_TIMESTAMP.sub("", raw))
-        body = " ".join(body.split()) or "♪"
-        for stamp in stamps:
-            fraction = stamp.group(3) or ""
-            at = int(stamp.group(1)) * 60 + int(stamp.group(2))
-            if fraction:
-                at += int(fraction) / (10 ** len(fraction))
-            out.append((float(at), body))
-    out.sort(key=lambda item: item[0])
-    deduped: list[tuple[float, str]] = []
-    for item in out:
-        if deduped and deduped[-1] == item:
-            continue
-        deduped.append(item)
-    return deduped
-
-
-def parse_vtt_timed(text: str) -> list[tuple[float, str]]:
-    """Timed (seconds, line) pairs from a WebVTT caption body.
-
-    Rolling auto-captions repeat the previous cue's words inside the next
-    cue; a cue that extends the previous line replaces it in place so the
-    synced window shows the full current phrase, not fragments."""
-    out: list[tuple[float, str]] = []
-    pending_at: Optional[float] = None
-    pending: list[str] = []
-
-    def flush() -> None:
-        nonlocal pending_at, pending
-        body = re.sub(r"<[^>]+>", "", " ".join(" ".join(pending).split())).strip()
-        at, pending, pending_at = pending_at, [], None
-        if at is None or not body or (out and body == out[-1][1]):
-            return
-        if out and body.startswith(out[-1][1]) and len(out[-1][1]) >= 4:
-            out[-1] = (out[-1][0], body)
-            return
-        out.append((at, body))
-
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        match = _VTT_TIMING.search(line) if "-->" in line else None
-        if match:
-            flush()
-            pending_at = (int(match.group(1) or 0) * 3600 + int(match.group(2)) * 60
-                          + int(match.group(3)) + int(match.group(4)) / 1000.0)
-        elif not line or line == "WEBVTT" or line.startswith(("Kind:", "Language:")):
-            flush()
-        elif pending_at is not None:
-            pending.append(line)
-    flush()
-    return out[:400]
-
-
-def synced_lyric_window(lines: list[tuple[float, str]], position: float, *,
-                        before: int = 2, after: int = 4) -> list[tuple[str, bool]]:
-    """(text, is_current) window around the lyric line active at position."""
-    if not lines:
-        return []
-    index = bisect_right([at for at, _ in lines], float(position or 0.0)) - 1
-    if index < 0:
-        return [(text, False) for _, text in lines[: before + after + 1]]
-    start = max(0, index - before)
-    return [(text, offset == index)
-            for offset, (_, text) in enumerate(lines[start: index + after + 1], start)]
-
-
 def _split_artist_title(track: Track) -> tuple[Optional[str], str]:
     title = _clean_search_title(track.title)
     if " - " in title:
@@ -982,11 +880,10 @@ class MusicPlayer:
         self._autoplay_pending: list[Track] = []
         self._autoplay_task: Optional[asyncio.Task] = None
         self._autoplay_failures = 0
-        # Synced-lyrics panel mode (persisted): timed lines per track URL
-        # (empty list = lookup attempted, none available), in-flight loads,
-        # and the poll loop's last-notified line index/throttle.
+        # Synced-lyrics panel mode (persisted): (lines, times) per track URL
+        # (empty lines = lookup done, none found), loads, poll index/throttle.
         self.lyrics_sync_enabled = False
-        self._timed_lyrics: dict[str, list[tuple[float, str]]] = {}
+        self._timed_lyrics: dict[str, tuple[list[tuple[float, str]], list[float]]] = {}
         self._lyrics_loads: set[str] = set()
         self._last_lyric_index = -2
         self._last_lyric_notify = 0.0
@@ -1537,7 +1434,7 @@ class MusicPlayer:
     def _store_timed_lyrics(self, url: str, lines: list[tuple[float, str]]) -> None:
         if url not in self._timed_lyrics and len(self._timed_lyrics) >= 8:
             self._timed_lyrics.pop(next(iter(self._timed_lyrics)))
-        self._timed_lyrics[url] = list(lines or [])
+        self._timed_lyrics[url] = (list(lines or []), [at for at, _ in lines or []])
 
     async def ensure_timed_lyrics(self) -> bool:
         """Load (awaited) the current track's timed lines; True when synced
@@ -1546,7 +1443,7 @@ class MusicPlayer:
             return False
         cached = self._timed_lyrics.get(self.current.url)
         if cached is not None:
-            return bool(cached)
+            return bool(cached[0])
         lines = await asyncio.to_thread(fetch_timed_lyrics, self.current)
         self._store_timed_lyrics(self.current.url, lines)
         return bool(lines)
@@ -1561,9 +1458,9 @@ class MusicPlayer:
             elif self.current.url in self._lyrics_loads:
                 state = "pending"
             else:
-                lines = self._timed_lyrics.get(self.current.url) or []
+                lines, times = self._timed_lyrics.get(self.current.url) or ([], [])
                 window = [{"text": text, "current": is_current}
-                          for text, is_current in synced_lyric_window(lines, position)]
+                          for text, is_current in _synced_window(lines, times, position)]
                 state = "synced" if window else "unavailable"
         return {"lyrics_sync_enabled": self.lyrics_sync_enabled,
                 "lyrics_state": state, "lyrics_window": window}
@@ -1598,10 +1495,10 @@ class MusicPlayer:
         a line tick must not rewrite the state file or kick prefetch work."""
         if not self.lyrics_sync_enabled:
             return
-        lines = self._timed_lyrics.get(track.url)
+        lines, times = self._timed_lyrics.get(track.url) or ([], [])
         if not lines:
             return
-        index = bisect_right([at for at, _ in lines], self._position_now()) - 1
+        index = bisect_right(times, self._position_now()) - 1
         now = time.monotonic()
         if index == self._last_lyric_index or now - self._last_lyric_notify < 1.5:
             return

@@ -275,6 +275,17 @@ async def _maybe_await(value):
     return value
 
 
+def _ok_reply_fmt(result: dict) -> dict[str, Any]:
+    """Interpolation values for a panel action's ok reply (shared by both views)."""
+    position = result.get("position", "?")
+    if "position_seconds" in result:
+        position = _fmt_duration(result.get("position_seconds")) or "0:00"
+    return {"title": result.get("title") or "?",
+            "count": result.get("cleared", result.get("count", 0)),
+            "position": position,
+            "percent": round(float(result.get("volume", 0)) * 100) if "volume" in result else 0}
+
+
 class MusicPanelView(discord.ui.View):
     """Shared persistent panel; stateless per guild (state lives in the adapter)."""
 
@@ -373,14 +384,8 @@ class MusicPanelView(discord.ui.View):
             logger.debug("[Discord] music panel action failed", exc_info=True)
             result = {"ok": False, "error_code": "generic"}
         if result.get("ok"):
-            position = result.get("position", "?")
-            if "position_seconds" in result:
-                position = _fmt_duration(result.get("position_seconds")) or "0:00"
-            fmt = {"title": result.get("title") or "?",
-                   "count": result.get("cleared", result.get("count", 0)),
-                   "position": position,
-                   "percent": round(float(result.get("volume", 0)) * 100) if "volume" in result else 0}
-            await interaction.response.send_message(t(ok_key, **fmt), ephemeral=True)
+            await interaction.response.send_message(
+                t(ok_key, **_ok_reply_fmt(result)), ephemeral=True)
         else:
             await interaction.response.send_message(
                 error_text(result.get("error_code")), ephemeral=True)
@@ -600,14 +605,8 @@ class MusicMoreView(discord.ui.View):
             logger.debug("[Discord] music More-panel action failed", exc_info=True)
             result = {"ok": False, "error_code": "generic"}
         if result.get("ok"):
-            position = result.get("position", "?")
-            if "position_seconds" in result:
-                position = _fmt_duration(result.get("position_seconds")) or "0:00"
-            fmt = {"title": result.get("title") or "?",
-                   "count": result.get("cleared", result.get("count", 0)),
-                   "position": position,
-                   "percent": round(float(result.get("volume", 0)) * 100) if "volume" in result else 0}
-            await interaction.response.send_message(t(ok_key, **fmt), ephemeral=True)
+            await interaction.response.send_message(
+                t(ok_key, **_ok_reply_fmt(result)), ephemeral=True)
         else:
             await interaction.response.send_message(
                 error_text(result.get("error_code")), ephemeral=True)
