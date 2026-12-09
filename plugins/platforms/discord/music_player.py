@@ -64,15 +64,19 @@ AUDIO_PRESETS = {
               + ",equalizer=f=300:width_type=o:width=1.2:g=-3"
               + ",equalizer=f=2500:width_type=o:width=1.5:g=4"
               + ",equalizer=f=6000:width_type=o:width=2:g=2"),
+    # Gentler normalization for fidelity: wide loudness range, more headroom.
+    "studio": "loudnorm=I=-16:TP=-2.0:LRA=18",
 }
 _PRESET_ALIASES = {
     "normal": "off", "default": "off", "none": "off", "flat": "off",
     "boost": "bass", "bassboost": "bass", "bass-boost": "bass",
     "quiet": "night", "nightmode": "night", "night-mode": "night",
     "voice": "vocal", "speech": "vocal",
+    "hifi": "studio", "hi-fi": "studio", "reference": "studio", "ref": "studio",
 }
 AUTOPLAY_BATCH = 5
 AUTOPLAY_MAX_FAILURES = 2
+_PROGRESS_TICK_SECONDS = 20.0
 CACHE_MAX_BYTES = 300 * 1024 * 1024
 CACHE_MAX_FILES = 150
 CACHE_MAX_TRACK_SECONDS = 3600
@@ -963,6 +967,7 @@ class MusicPlayer:
         # Autoplay/radio + audio preset (persisted), listening stats
         # (persisted), background prefetch/download-cache bookkeeping.
         self.autoplay_enabled = False
+        self.block_duplicates = False
         self.audio_preset = "off"
         self._stats_total = 0
         self._stats_by_url: dict[str, dict[str, Any]] = {}
@@ -985,6 +990,7 @@ class MusicPlayer:
         self._lyrics_loads: set[str] = set()
         self._last_lyric_index = -2
         self._last_lyric_notify = 0.0
+        self._last_progress_notify = 0.0
         self._state_path = Path(state_path) if state_path else None
         if self._state_path is not None:
             self._load_state()
@@ -1020,6 +1026,7 @@ class MusicPlayer:
             self.loop_mode = str(data["loop_mode"])
         self.autoplay_enabled = bool(data.get("autoplay_enabled"))
         self.lyrics_sync_enabled = bool(data.get("lyrics_sync_enabled"))
+        self.block_duplicates = bool(data.get("block_duplicates"))
         preset = normalize_audio_preset(data.get("audio_preset"))
         if preset:
             self.audio_preset = preset
@@ -1059,6 +1066,7 @@ class MusicPlayer:
                 "volume": self.volume, "loop_mode": self.loop_mode,
                 "autoplay_enabled": self.autoplay_enabled,
                 "lyrics_sync_enabled": self.lyrics_sync_enabled,
+                "block_duplicates": self.block_duplicates,
                 "audio_preset": self.audio_preset,
                 "stats": self._stats_state()}
         try:
@@ -1244,6 +1252,20 @@ class MusicPlayer:
             else:
                 track = await asyncio.to_thread(extract_single_track, normalized)
                 tracks = [replace(track, requested_by=requested_by)]
+            if self.block_duplicates:
+                existing = {t.url for t in self._queue}
+                if self.current is not None:
+                    existing.add(self.current.url)
+                deduped: list[Track] = []
+                seen: set[str] = set()
+                for track in tracks:
+                    if track.url in existing or track.url in seen:
+                        continue
+                    seen.add(track.url)
+                    deduped.append(track)
+                if not deduped:
+                    raise MusicPlaybackError("duplicate_track")
+                tracks = deduped
             was_idle = self.current is None and (
                 self._supervisor is None or self._supervisor.done())
             pre_queue_empty = self.current is None and not self._queue
@@ -1466,6 +1488,32 @@ class MusicPlayer:
         self._notify_state_change("queue_changed", self.current)
         return {"ok": True, "lyrics_sync_enabled": self.lyrics_sync_enabled}
 
+    def set_block_duplicates(self, enabled: bool) -> dict[str, Any]:
+        """Toggle duplicate blocking for enqueue (persisted): when on, a URL
+        already playing or queued (or repeated inside one playlist) is
+        refused instead of queued again."""
+        self.block_duplicates = bool(enabled)
+        self._persist()
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "block_duplicates": self.block_duplicates}
+
+    def recommend_urls(self, limit: int = 5) -> list[str]:
+        """Most-played URLs not heard this session and not already queued.
+
+        Ranked by lifetime plays, ties broken by recency in the
+        most-recent-first stats list."""
+        excluded = set(self._recent_urls)
+        if self.current is not None:
+            excluded.add(self.current.url)
+        excluded.update(t.url for t in self._queue)
+        recency = {str(item.get("url")): index
+                   for index, item in enumerate(self._stats_recent)}
+        ranked = sorted(
+            self._stats_by_url.items(),
+            key=lambda item: (-int(item[1].get("count") or 0),
+                              recency.get(item[0], len(recency) + 1)))
+        return [url for url, _entry in ranked if url not in excluded][: max(0, limit)]
+
     def _schedule_timed_lyrics(self, track: Track) -> None:
         if track.url in self._timed_lyrics or track.url in self._lyrics_loads:
             return
@@ -1520,6 +1568,29 @@ class MusicPlayer:
         return {"lyrics_sync_enabled": self.lyrics_sync_enabled,
                 "lyrics_state": state, "lyrics_window": window}
 
+    def _panel_event(self, event: str, track: Track) -> None:
+        """Direct adapter hook for high-frequency cosmetic refreshes (lyric
+        lines, progress ticks): skips the persist/prefetch side effects of
+        _notify_state_change, which a per-line/per-tick call must not incur."""
+        fn = getattr(self._adapter, "_on_music_state_change", None)
+        if not callable(fn):
+            return
+        try:
+            fn(self.guild_id, event, track.to_dict(), None)
+        except Exception:  # health: allow BLE001 -- panel refresh is cosmetic; supervisor continues
+            logger.debug("music panel event hook failed (guild=%s)", self.guild_id)
+
+    def _maybe_notify_progress_tick(self, track: Track) -> None:
+        """Periodic panel refresh so the tuner needle/elapsed keep moving
+        between track events (throttled well under Discord edit limits)."""
+        if self.paused:
+            return
+        now = time.monotonic()
+        if now - self._last_progress_notify < _PROGRESS_TICK_SECONDS:
+            return
+        self._last_progress_notify = now
+        self._panel_event("progress_tick", track)
+
     def _maybe_notify_lyric_line(self, track: Track) -> None:
         """Panel-refresh hook when the active lyric line changes (throttled).
 
@@ -1536,12 +1607,7 @@ class MusicPlayer:
             return
         self._last_lyric_index = index
         self._last_lyric_notify = now
-        fn = getattr(self._adapter, "_on_music_state_change", None)
-        if callable(fn):
-            try:
-                fn(self.guild_id, "lyrics_line", track.to_dict(), None)
-            except Exception:  # health: allow BLE001 -- lyric line refresh is cosmetic; supervisor continues
-                logger.debug("music lyric-line hook failed (guild=%s)", self.guild_id)
+        self._panel_event("lyrics_line", track)
 
     # -- sleep timer ----------------------------------------------------------
 
@@ -1666,7 +1732,7 @@ class MusicPlayer:
         return {"ok": True, "autoplay_enabled": self.autoplay_enabled}
 
     def set_audio_preset(self, preset: Optional[str] = None) -> dict[str, Any]:
-        """Set the ffmpeg audio preset (off/bass/night/vocal). No argument
+        """Set the ffmpeg audio preset (off/bass/night/vocal/studio). No argument
         cycles to the next preset. A playing track restarts its producer at
         the current position so the new chain applies immediately."""
         if preset is None:
@@ -1757,6 +1823,7 @@ class MusicPlayer:
                 "queue": [t.to_dict() for t in self._queue],
                 "loop_mode": self.loop_mode,
                 "autoplay_enabled": self.autoplay_enabled,
+                "block_duplicates": self.block_duplicates,
                 "audio_preset": self.audio_preset,
                 "stats": {"total_plays": self._stats_total,
                           "top_tracks": [dict(e) for e in top_tracks],
@@ -1940,6 +2007,11 @@ class MusicPlayer:
                 except MusicPlaybackError as e:
                     self._record_skipped(track, e.code)
                     return "error"
+                # Remember it so seek/preset restarts of this track don't pay
+                # a fresh yt-dlp extraction before the producer can spawn.
+                self._stream_cache[track.url] = stream_url
+                while len(self._stream_cache) > _STREAM_CACHE_MAX:
+                    self._stream_cache.pop(next(iter(self._stream_cache)))
             mixer = self._mixer()
             if mixer is None:
                 self._record_skipped(track, "no_mixer")
@@ -1989,6 +2061,7 @@ class MusicPlayer:
                         self._adapter_hook("_reset_voice_timeout")
                         last_reset = now
                     self._maybe_notify_lyric_line(track)
+                    self._maybe_notify_progress_tick(track)
                     await asyncio.sleep(0.25)
                 if outcome != "sleep":
                     if self._seek_target is not None:

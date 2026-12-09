@@ -33,7 +33,8 @@ _ERROR_CODES = {
     "queue_full", "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected",
     "numpy_missing", "not_in_voice", "join_failed", "invalid_position",
     "bad_loop_mode", "no_results", "no_previous", "nothing_to_undo", "bad_seek",
-    "bad_sleep", "bad_preset", "bad_volume",
+    "bad_sleep", "bad_preset", "bad_volume", "duplicate_track",
+    "no_recommendations",
 }
 
 # Main panel layout (3 rows): add / transport / seek, ordered left-to-right
@@ -566,6 +567,11 @@ class MusicMoreView(discord.ui.View):
         if preset_item is not None:
             preset = str(snapshot.get("audio_preset") or "off")
             preset_item.label = preset.capitalize() if preset != "off" else "Preset"
+        dupes_item = by_id.get("music_panel:block_duplicates")
+        if dupes_item is not None:
+            dupes_item.style = (discord.ButtonStyle.success
+                                if snapshot.get("block_duplicates")
+                                else discord.ButtonStyle.secondary)
         restart_item = by_id.get("music_panel:restart")
         if restart_item is not None:
             restart_item.disabled = snapshot.get("current") is None
@@ -692,6 +698,34 @@ class MusicMoreView(discord.ui.View):
         stats = snapshot.get("stats") if isinstance(snapshot, dict) else None
         await interaction.response.send_message(
             _format_panel_stats(stats or {}), ephemeral=True)
+
+    @discord.ui.button(label="Dupes", custom_id="music_panel:block_duplicates",
+                       emoji="🚫", style=discord.ButtonStyle.secondary)
+    async def dupes_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _gate(self._adapter, interaction):
+            return
+        guild_id = interaction.guild.id
+        try:
+            snapshot = self._adapter.music_status(guild_id)
+        except Exception:  # health: allow BLE001 -- toggle reads are best-effort
+            logger.debug("[Discord] music More-panel dupes-toggle status failed", exc_info=True)
+            snapshot = {}
+        enabled = not (snapshot.get("block_duplicates")
+                       if isinstance(snapshot, dict) else False)
+        try:
+            result = await _maybe_await(
+                self._adapter.music_set_block_duplicates(guild_id, enabled))
+        except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
+            logger.debug("[Discord] music More-panel dupes-toggle action failed", exc_info=True)
+            result = {"ok": False, "error_code": "generic"}
+        if result.get("ok"):
+            key = ("gateway.music.duplicates_on" if result.get("block_duplicates")
+                   else "gateway.music.duplicates_off")
+            await interaction.response.send_message(t(key), ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                error_text(result.get("error_code")), ephemeral=True)
+        await self._refresh_all(interaction)
 
     @discord.ui.button(label="Clear", custom_id="music_panel:clear",
                        emoji="🧹", style=discord.ButtonStyle.secondary)

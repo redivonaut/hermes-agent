@@ -4035,6 +4035,37 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return self._music_error(e)
         return {"ok": True, "available": available, "title": player.current.title}
 
+    def music_set_block_duplicates(self, guild_id: int, enabled: bool) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).set_block_duplicates(bool(enabled))
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    async def music_recommend(self, guild_id: int, requested_by: Optional[str] = None,
+                              limit: int = 5) -> dict[str, Any]:
+        """Queue most-played tracks not heard this session and not already
+        queued (see MusicPlayer.recommend_urls)."""
+        player = self._music_player_for(guild_id)
+        urls = player.recommend_urls(limit)
+        if not urls:
+            return {"ok": False, "error_code": "no_recommendations"}
+        module = _music_player_module()
+        added = 0
+        last_error: Optional[str] = None
+        for url in urls:
+            try:
+                result = await player.enqueue(url, requested_by=requested_by)
+            except module.MusicPlaybackError as e:
+                last_error = e.code
+                if e.code == "queue_full":
+                    break
+                continue
+            if result.get("ok"):
+                added += 1
+        if not added:
+            return {"ok": False, "error_code": last_error or "no_recommendations"}
+        return {"ok": True, "added": added}
+
     def music_stats(self, guild_id: int) -> dict[str, Any]:
         snapshot = self.music_status(guild_id)
         return {"ok": True, "stats": snapshot.get("stats") or {}}

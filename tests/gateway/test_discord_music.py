@@ -213,7 +213,9 @@ class TestSpotifyAndLyricsHelpers:
 
     def test_audio_presets_and_measured_loudnorm(self):
         assert mp.normalize_audio_preset("Boost") == "bass"
+        assert mp.normalize_audio_preset("hifi") == "studio"
         assert mp.normalize_audio_preset("bogus") is None
+        assert "LRA=18" in mp.audio_filter_chain("studio")
         bass_argv = mp.build_ffmpeg_argv("ffmpeg", "https://media.example.com/x.opus",
                                          preset="bass")
         assert "bass=g=10" in bass_argv[bass_argv.index("-af") + 1]
@@ -454,7 +456,8 @@ class TestMusicPlayer:
             "last_error_code": None, "position_seconds": 0.0,
             "remaining_seconds": None, "queue_remaining_seconds": 0.0,
             "sleep_remaining_seconds": None, "sleep_after_track": False,
-            "lyrics_sync_enabled": False, "lyrics_state": "off", "lyrics_window": []}
+            "lyrics_sync_enabled": False, "lyrics_state": "off", "lyrics_window": [],
+            "block_duplicates": False}
 
     @pytest.mark.asyncio
     async def test_lyrics_sync_toggle_and_snapshot_window(self, fake_player_env, monkeypatch):
@@ -815,7 +818,39 @@ class TestMusicPlayer:
         argv = _FakeProc.instances[-1].argv
         assert "bass=g=10" in argv[argv.index("-af") + 1]
         assert player.set_audio_preset("off")["audio_preset"] == "off"
+        player.set_audio_preset("vocal")
+        assert player.set_audio_preset(None)["audio_preset"] == "studio"
+        assert player.set_audio_preset(None)["audio_preset"] == "off"
         await player.stop()
+
+    @pytest.mark.asyncio
+    async def test_block_duplicates_rejects_queued_url(self, fake_player_env):
+        player, _adapter = fake_player_env
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await async_wait_until(lambda: player.current is not None, what="track started")
+        assert player.set_block_duplicates(True)["block_duplicates"] is True
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        assert exc.value.code == "duplicate_track"
+        assert player.set_block_duplicates(False)["block_duplicates"] is False
+        result = await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        assert result["ok"] is True
+        await player.stop()
+
+    @pytest.mark.asyncio
+    async def test_recommend_urls_ranking_and_exclusions(self, fake_player_env):
+        player, _adapter = fake_player_env
+        player._stats_by_url = {
+            url: {"title": url, "url": url, "count": count}
+            for url, count in [("u1", 5), ("u2", 9), ("u3", 9), ("u4", 1)]}
+        player._stats_recent = [{"url": "u3"}, {"url": "u2"}]  # most-recent first
+        player._recent_urls.append("u2")  # heard this session
+        player._queue.append(mp.Track(title="Q", url="u1"))
+        assert player.recommend_urls(5) == ["u3", "u4"]
+        assert player.recommend_urls(1) == ["u3"]
+        player._queue.clear()
+        player._recent_urls.extend(["u3", "u4"])
+        assert player.recommend_urls(5) == ["u1"]
 
     @pytest.mark.asyncio
     async def test_download_cache_replays_from_disk(self, mixer_mod, monkeypatch, tmp_path):
@@ -951,6 +986,7 @@ def _make_music_adapter():
         "position_seconds": 12.0, "remaining_seconds": 175.0,
         "queue_remaining_seconds": 240.0, "sleep_remaining_seconds": None,
         "sleep_after_track": False, "autoplay_enabled": False, "audio_preset": "off",
+        "block_duplicates": False,
         "stats": {"total_plays": 3,
                   "top_tracks": [{"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
                                   "count": 2}],
@@ -991,6 +1027,9 @@ def _make_music_adapter():
         return_value={"ok": True, "lyrics_sync_enabled": True})
     adapter.music_timed_lyrics_available = AsyncMock(
         return_value={"ok": True, "available": False})
+    adapter.music_set_block_duplicates = MagicMock(
+        return_value={"ok": True, "block_duplicates": True})
+    adapter.music_recommend = AsyncMock(return_value={"ok": True, "added": 3})
     adapter.search_music = AsyncMock(return_value={"ok": True, "results": [
         {"title": "Top Hit", "url": "https://www.youtube.com/watch?v=top",
          "duration": 200, "requested_by": None},
@@ -1208,6 +1247,13 @@ class TestMusicCommand:
         assert "Synced lyrics off" in await cmd("/music lyrics off")
         assert adapter.music_set_lyrics_sync.call_args.args == (111, False)
 
+        assert "Duplicate blocking on" in await cmd("/music duplicates on")
+        assert adapter.music_set_block_duplicates.call_args.args == (111, True)
+        assert "Duplicate blocking" in await cmd("/music duplicates")
+        assert "Queued 3" in await cmd("/music recommend")
+        adapter.music_recommend.assert_awaited_once()
+        assert adapter.music_recommend.await_args.kwargs["limit"] == 5
+
         stats_text = await cmd("/music stats")
         assert "3 track play" in stats_text and "Song A" in stats_text
         assert "Alice" in stats_text
@@ -1305,6 +1351,7 @@ def _make_panel_adapter(allowed=True):
         "queue_remaining_seconds": 187.0, "sleep_remaining_seconds": None,
         "sleep_after_track": False, "autoplay_enabled": True, "audio_preset": "bass",
         "lyrics_sync_enabled": False, "lyrics_state": "off", "lyrics_window": [],
+        "block_duplicates": True,
         "queue": [{"title": "[MV] Song B", "url": "https://www.youtube.com/watch?v=b", "duration": 65,
                    "requested_by_name": "Bob"}],
         "stats": {"total_plays": 3,
@@ -1341,6 +1388,8 @@ def _make_panel_adapter(allowed=True):
         "ok": True, "title": "Song A", "lyrics": "la la la"})
     adapter.music_set_lyrics_sync = MagicMock(
         return_value={"ok": True, "lyrics_sync_enabled": True})
+    adapter.music_set_block_duplicates = MagicMock(
+        return_value={"ok": True, "block_duplicates": True})
     adapter.leave_voice_channel = AsyncMock()
     adapter.play_music_for_user = AsyncMock(return_value={
         "ok": True, "status": "playing", "added": 1, "title": "Song A", "position": 0})
@@ -1554,6 +1603,19 @@ class TestMusicPanel:
         adapter.music_set_lyrics_sync.assert_called_once_with(111, False)
         assert "Synced lyrics off" in interaction.response.send_message.await_args.args[0]
 
+    @pytest.mark.asyncio
+    async def test_dupes_button_toggles_block_duplicates(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        more = panel_mod.MusicMoreView(adapter, view)
+        adapter.music_set_block_duplicates = MagicMock(
+            return_value={"ok": True, "block_duplicates": False})
+        interaction = _make_panel_interaction()
+        await _panel_child(more, "music_panel:block_duplicates").callback(interaction)
+        # Fake snapshot has block_duplicates on, so the click turns it off.
+        adapter.music_set_block_duplicates.assert_called_once_with(111, False)
+        assert "Duplicate blocking off" in interaction.response.send_message.await_args.args[0]
+
     def test_panel_embed_shows_synced_lyrics_window(self, panel_mod):
         adapter = _make_panel_adapter()
         original_status = adapter.music_status
@@ -1613,7 +1675,8 @@ class TestMusicPanel:
         for custom_id in ("music_panel:resume", "music_panel:restart",
                           "music_panel:loop", "music_panel:shuffle",
                           "music_panel:autoplay", "music_panel:preset",
-                          "music_panel:stats", "music_panel:clear",
+                          "music_panel:stats", "music_panel:block_duplicates",
+                          "music_panel:clear",
                           "music_panel:stop", "music_panel:leave"):
             assert custom_id not in rows
         first_row = [c.custom_id for c in view.children if c.row == 0]
@@ -1627,16 +1690,19 @@ class TestMusicPanel:
         adapter = _make_panel_adapter()
         more = panel_mod.MusicMoreView(adapter)
         components = more.to_components()
-        assert [len(row["components"]) for row in components] == [5, 4]
+        assert [len(row["components"]) for row in components] == [5, 5]
         assert {c.custom_id for c in more.children} == {
             "music_panel:restart", "music_panel:loop", "music_panel:shuffle",
             "music_panel:autoplay", "music_panel:preset", "music_panel:stats",
-            "music_panel:clear", "music_panel:stop", "music_panel:leave"}
+            "music_panel:block_duplicates", "music_panel:clear",
+            "music_panel:stop", "music_panel:leave"}
         more._sync(111)
         autoplay = _panel_child(more, "music_panel:autoplay")
         assert autoplay.style == panel_mod.discord.ButtonStyle.success
         assert _panel_child(more, "music_panel:preset").label == "Bass"
         assert _panel_child(more, "music_panel:restart").disabled is False
+        assert (_panel_child(more, "music_panel:block_duplicates").style
+                == panel_mod.discord.ButtonStyle.success)
 
         adapter.music_status = lambda gid: {
             "current": None, "paused": False, "volume": 0.5, "loop_mode": "off",
@@ -1647,6 +1713,8 @@ class TestMusicPanel:
         autoplay = _panel_child(more, "music_panel:autoplay")
         assert autoplay.style == panel_mod.discord.ButtonStyle.secondary
         assert _panel_child(more, "music_panel:preset").label == "Preset"
+        assert (_panel_child(more, "music_panel:block_duplicates").style
+                == panel_mod.discord.ButtonStyle.secondary)
 
     @pytest.mark.asyncio
     async def test_more_button_opens_ephemeral_more_view(self, panel_mod):

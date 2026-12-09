@@ -300,7 +300,7 @@ class GatewayVoiceMixin:
 
     # --- /music (YouTube playback in the bound Discord voice channel) ---
 
-    _MUSIC_VERBS = {"play", "next", "playnext", "search", "skip", "pause", "resume", "back", "previous", "restart", "seek", "forward", "rewind", "undo", "sleep", "stop", "queue", "now", "status", "progress", "volume", "leave", "panel", "loop", "shuffle", "remove", "move", "clear", "autoplay", "radio", "preset", "audio", "lyrics", "stats", "recent"}
+    _MUSIC_VERBS = {"play", "next", "playnext", "search", "skip", "pause", "resume", "back", "previous", "restart", "seek", "forward", "rewind", "undo", "sleep", "stop", "queue", "now", "status", "progress", "volume", "leave", "panel", "loop", "shuffle", "remove", "move", "clear", "autoplay", "radio", "preset", "audio", "lyrics", "stats", "recent", "duplicates", "recommend"}
 
     @staticmethod
     async def _music_call(fn, *args, **kwargs):
@@ -316,6 +316,7 @@ class GatewayVoiceMixin:
             "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
             "invalid_position", "bad_loop_mode", "no_results", "no_previous",
             "nothing_to_undo", "bad_seek", "bad_sleep", "bad_preset",
+            "duplicate_track", "no_recommendations",
         } else t("gateway.music.error_generic")
 
     @staticmethod
@@ -518,6 +519,8 @@ class GatewayVoiceMixin:
             "lyrics": self._music_lyrics_action,
             "stats": self._music_stats_action,
             "recent": self._music_recent_action,
+            "duplicates": self._music_duplicates_action,
+            "recommend": self._music_recommend_action,
         }
         return await handlers[action](event, adapter, guild_id, arg)
 
@@ -856,6 +859,33 @@ class GatewayVoiceMixin:
         if len(lyrics) > 1800:
             lyrics = lyrics[:1800].rsplit("\n", 1)[0] + "\n" + t("gateway.music.lyrics_truncated")
         return f"{header}\n{lyrics}"
+
+    async def _music_duplicates_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_set_block_duplicates"):
+            return t("gateway.music.unsupported")
+        token = (arg or "").strip().split()[0].lower() if (arg or "").strip() else ""
+        if token in {"on", "off"}:
+            result = await self._music_call(
+                adapter.music_set_block_duplicates, guild_id, token == "on")
+            if not result.get("ok"):
+                return self._music_error_reply(result.get("error_code"))
+            return t("gateway.music.duplicates_on" if result.get("block_duplicates")
+                     else "gateway.music.duplicates_off")
+        snapshot = adapter.music_status(guild_id)
+        state = "on" if snapshot.get("block_duplicates") else "off"
+        return t("gateway.music.duplicates_status", state=state)
+
+    async def _music_recommend_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_recommend"):
+            return t("gateway.music.unsupported")
+        token = (arg or "").strip().split()[0] if (arg or "").strip() else ""
+        limit = min(10, max(1, int(token))) if token.isdigit() else 5
+        result = await self._music_call(
+            adapter.music_recommend, guild_id,
+            requested_by=str(event.source.user_id), limit=limit)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.recommend_done", count=result.get("added") or 0)
 
     def _format_music_stats(self, stats: dict, *, recent_only: bool = False) -> str:
         recent = stats.get("recent") or []
