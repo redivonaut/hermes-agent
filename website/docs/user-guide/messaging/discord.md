@@ -891,6 +891,7 @@ Notes:
 /music now              Show the current track
 /music volume <0-100>   Set playback volume for this server
 /music leave            Stop playback and disconnect from the VC
+/music panel            Post an interactive button panel (Play a link opens a URL modal)
 ```
 
 Notes:
@@ -899,6 +900,7 @@ Notes:
 - Setup: the bot needs **Connect + Speak** (see [Voice Mode](../features/voice-mode.md#1-discord-bot-permissions)) and `ffmpeg`; `yt-dlp` ships in the `discord` extra and lazy-installs on first use (`hermes pm install --extra discord`).
 - `/music` installs the voice mixer on the live connection if `voice_fx` never did, so music works without enabling the ambient bed/acks. Playback counts as activity for the inactivity timer.
 - Control is via the `/music` command only — there is no agent music tool, so spoken requests in the channel ("Hermes, skip this") are transcribed for the agent but don't drive playback. Use headphones: with room speakers, the bot's mic feed can pick up the music itself.
+- `/music panel` posts a persistent button panel (Play a link / Skip / Pause / Resume / Stop / Queue / Leave + volume dropdown); button clicks are gated to the same allowlist as slash commands, results are ephemeral, and the panel embed re-renders the now-playing state after each action. Panels keep working across gateway restarts.
 
 ## Forum Channels
 

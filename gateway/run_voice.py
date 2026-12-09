@@ -300,7 +300,7 @@ class GatewayVoiceMixin:
 
     # --- /music (YouTube playback in the bound Discord voice channel) ---
 
-    _MUSIC_VERBS = {"play", "skip", "pause", "resume", "stop", "queue", "now", "status", "volume", "leave"}
+    _MUSIC_VERBS = {"play", "skip", "pause", "resume", "stop", "queue", "now", "status", "volume", "leave", "panel"}
 
     @staticmethod
     async def _music_call(fn, *args, **kwargs):
@@ -428,6 +428,7 @@ class GatewayVoiceMixin:
             "now": self._music_status_action,
             "status": self._music_status_action,
             "volume": self._music_volume_action,
+            "panel": self._music_panel_action,
         }
         return await handlers[action](event, adapter, guild_id, arg)
 
@@ -481,6 +482,13 @@ class GatewayVoiceMixin:
     async def _music_status_action(self, event, adapter, guild_id, arg, *, queue_only: bool = False) -> str:
         snapshot = adapter.music_status(guild_id)
         return self._format_music_status(snapshot, queue_only=queue_only)
+
+    async def _music_panel_action(self, event, adapter, guild_id, arg) -> str:
+        sent = await self._music_call(
+            adapter.send_music_panel, guild_id, int(event.source.chat_id))
+        if not sent:
+            return t("gateway.music.error_panel_failed")
+        return t("gateway.music.panel_sent")
 
     async def _music_volume_action(self, event, adapter, guild_id, arg) -> str:
         pct = self._parse_music_volume(arg)

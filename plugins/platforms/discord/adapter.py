@@ -62,6 +62,16 @@ def _music_player_module():
         return music_player
 
 
+def _music_panel_module():
+    """Sibling ``music_panel`` module: flat import (plugin dir on sys.path) else package-relative."""
+    try:
+        import music_panel
+        return music_panel
+    except ImportError:
+        from . import music_panel
+        return music_panel
+
+
 def _image_ext_from_content_type(content_type: str) -> str:
     """Attachment extension for a downloaded image (png unless jpeg/gif/webp is evident)."""
     if "jpeg" in content_type or "jpg" in content_type:
@@ -162,7 +172,8 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
      "/voice {mode}", None),
     ("music", "platform.discord.command.music.description",
      (("action", str, "", "platform.discord.command.music.arg_action",
-       (("platform.discord.command.music.choice_play", "play"),
+       (("platform.discord.command.music.choice_panel", "panel"),
+        ("platform.discord.command.music.choice_play", "play"),
         ("platform.discord.command.music.choice_skip", "skip"),
         ("platform.discord.command.music.choice_pause", "pause"),
         ("platform.discord.command.music.choice_resume", "resume"),
@@ -1486,6 +1497,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             # DISPATCH stamp must not leak into this connection's liveness samples (#109521).
             # READY itself is a DISPATCH event, so a healthy connection stamps almost immediately.
             self._last_dispatched_event_monotonic = None
+            self._music_panel_view_obj = None  # fresh client: rebuild + re-register the persistent panel view
+            self._music_panel_registered = False
             adapter_self = self  # capture for closure
 
             @self._client.event
@@ -1583,6 +1596,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if self._slash_commands:
                 # Registration walks the skill catalog on disk (#110707); keep the loop free.
                 await asyncio.to_thread(self._register_slash_commands)
+            self._register_music_panel_view()
             self._disconnecting = False
             self._bot_task = asyncio.create_task(self._client.start(self.config.token))
             self._bot_task.add_done_callback(self._handle_bot_task_done)
@@ -3814,6 +3828,75 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     def music_set_volume(self, guild_id: int, volume: float) -> dict[str, Any]:
         return self._music_player_for(guild_id).set_volume(volume)
+
+    def _music_panel_view(self):
+        view = getattr(self, "_music_panel_view_obj", None)
+        if view is None:
+            view = _music_panel_module().build_music_panel_view(self)
+            self._music_panel_view_obj = view
+        return view
+
+    def _register_music_panel_view(self) -> None:
+        """Register the persistent panel view so old panel messages keep working
+        across restarts (discord.py routes by custom_id to this one instance)."""
+        if not self._client or getattr(self, "_music_panel_registered", False):
+            return
+        try:
+            self._client.add_view(self._music_panel_view())
+            self._music_panel_registered = True
+        except Exception:
+            logger.debug("[Discord] music panel view registration failed", exc_info=True)
+
+    async def send_music_panel(self, guild_id: int, channel_id: int) -> bool:
+        """Post the interactive music panel to a text channel; False when unreachable."""
+        if not self._client:
+            return False
+        channel = self._client.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self._client.fetch_channel(channel_id)
+            except Exception:  # health: allow BLE001 -- panel send is best-effort; caller maps False to an error reply
+                logger.debug("[Discord] music panel channel fetch failed", exc_info=True)
+                return False
+        self._register_music_panel_view()
+        view = self._music_panel_view()
+        module = _music_panel_module()
+        message = await channel.send(
+            embed=module.build_music_panel_embed(self, guild_id), view=view)
+        view.remember_message(guild_id, message)
+        return True
+
+    async def play_music_for_user(self, guild_id: int, url: str, *, user_id: Any,
+                                  user_name: Optional[str] = None, channel=None) -> dict[str, Any]:
+        """Panel/modal entry point: join the clicker's voice channel (binding the
+        text channel for voice routing), then enqueue via the normal path."""
+        user_vc = await self.get_user_voice_channel(guild_id, str(user_id))
+        connected = self.is_in_voice_channel(guild_id)
+        vc = getattr(self, "_voice_clients", {}).get(guild_id)
+        if user_vc is not None and (not connected or vc is None
+                                     or getattr(vc.channel, "id", None) != user_vc.id):
+            if channel is None:
+                return {"ok": False, "error_code": "not_in_voice"}
+            is_thread = isinstance(channel, discord.Thread)
+            source = self.build_source(
+                chat_id=str(channel.id),
+                chat_name=getattr(channel, "name", None),
+                chat_type="thread" if is_thread else "group",
+                user_id=str(user_id), user_name=user_name,
+                thread_id=str(channel.id) if is_thread else None,
+                guild_id=str(guild_id),
+                parent_chat_id=self._get_parent_channel_id(channel) if is_thread else None)
+            try:
+                joined = await self.join_voice_channel(
+                    user_vc, text_channel_id=int(channel.id), source=source.to_dict())
+            except Exception:  # health: allow BLE001 -- join failures become a panel error reply, mirroring /voice join
+                logger.debug("[Discord] music panel voice join failed", exc_info=True)
+                return {"ok": False, "error_code": "join_failed"}
+            if not joined:
+                return {"ok": False, "error_code": "join_failed"}
+        elif not connected:
+            return {"ok": False, "error_code": "not_in_voice"}
+        return await self.play_music_youtube(guild_id, url, requested_by=str(user_id))
 
     async def get_user_voice_channel(self, guild_id: int, user_id: str):
         """Return the voice channel the user is currently in, or None."""

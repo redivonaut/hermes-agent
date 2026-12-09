@@ -419,6 +419,16 @@ class TestMusicCommand:
         assert "music" in runner._gateway_plain_command_handlers()
 
     @pytest.mark.asyncio
+    async def test_panel_posts_music_panel(self, runner):
+        adapter = _make_music_adapter()
+        adapter.send_music_panel = AsyncMock(return_value=True)
+        event = _make_music_event("/music panel")
+        self._wire(runner, event, adapter)
+        result = await runner._handle_music_command(event)
+        assert "panel" in result.lower()
+        adapter.send_music_panel.assert_awaited_once_with(111, 123)
+
+    @pytest.mark.asyncio
     async def test_numpy_missing_error_mapping(self, runner):
         adapter = _make_music_adapter()
         adapter.play_music_youtube = AsyncMock(
@@ -448,3 +458,139 @@ class TestMusicNumpyGuard:
         adapter._voice_fx_cfg = {}
         result = await adapter.play_music_youtube(111, "https://www.youtube.com/watch?v=abc")
         assert result == {"ok": False, "error_code": "numpy_missing"}
+
+
+# =====================================================================
+# Interactive music panel (buttons + URL modal)
+# =====================================================================
+
+@pytest.fixture(scope="module")
+def panel_mod():
+    real_discord = sys.modules.get("discord")
+    if real_discord is None or not isinstance(getattr(real_discord, "__file__", None), str):
+        pytest.skip("discord.py not installed")
+    import music_panel as mpn
+    return mpn
+
+
+def _make_panel_adapter(allowed=True):
+    adapter = SimpleNamespace()
+    adapter._is_allowed_user = lambda uid, guild=None, is_dm=False: allowed
+    adapter.music_status = lambda gid: {
+        "current": {"title": "Song A", "url": "https://www.youtube.com/watch?v=a", "duration": 187},
+        "paused": False, "volume": 0.9,
+        "queue": [{"title": "Song B", "url": "https://www.youtube.com/watch?v=b", "duration": 65}]}
+    adapter.music_skip = AsyncMock(return_value={"ok": True, "title": "Song A"})
+    adapter.music_pause = MagicMock(return_value={"ok": True, "title": "Song A"})
+    adapter.music_resume = MagicMock(return_value={"ok": True, "title": "Song A"})
+    adapter.music_stop = AsyncMock(return_value={"ok": True, "cleared": 2})
+    adapter.music_set_volume = MagicMock(return_value={"ok": True, "volume": 0.5})
+    adapter.leave_voice_channel = AsyncMock()
+    adapter.play_music_for_user = AsyncMock(return_value={
+        "ok": True, "status": "playing", "added": 1, "title": "Song A", "position": 0})
+    return adapter
+
+
+def _make_panel_interaction():
+    return SimpleNamespace(
+        guild=SimpleNamespace(id=111),
+        user=SimpleNamespace(id=1, display_name="User"),
+        channel=SimpleNamespace(id=999, name="general"),
+        message=SimpleNamespace(edit=AsyncMock()),
+        response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock()),
+    )
+
+
+def _panel_child(view, custom_id):
+    return next(c for c in view.children if c.custom_id == custom_id)
+
+
+class TestMusicPanel:
+    @pytest.mark.asyncio
+    async def test_skip_button_runs_action_and_refreshes(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:skip").callback(interaction)
+        adapter.music_skip.assert_awaited_once_with(111)
+        assert "Song A" in interaction.response.send_message.await_args.args[0]
+        interaction.message.edit.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unauthorized_click_is_refused(self, panel_mod):
+        adapter = _make_panel_adapter(allowed=False)
+        view = panel_mod.build_music_panel_view(adapter)
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:skip").callback(interaction)
+        adapter.music_skip.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_play_button_opens_url_modal(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:play").callback(interaction)
+        interaction.response.send_modal.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_volume_select_sets_volume(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        interaction = _make_panel_interaction()
+        select = _panel_child(view, "music_panel:volume")
+        select._values = ["50"]
+        await select.callback(interaction)
+        assert adapter.music_set_volume.call_args.args[1] == 0.5
+
+    @pytest.mark.asyncio
+    async def test_url_modal_submit_plays_for_user(self, panel_mod):
+        adapter = _make_panel_adapter()
+        modal = panel_mod.MusicUrlModal(adapter)
+        modal.url_input._value = "https://www.youtube.com/watch?v=abc"
+        interaction = _make_panel_interaction()
+        await modal.on_submit(interaction)
+        adapter.play_music_for_user.assert_awaited_once()
+        args, kwargs = adapter.play_music_for_user.await_args
+        assert args[1] == "https://www.youtube.com/watch?v=abc"
+        assert kwargs["user_id"] == 1
+
+    def test_panel_embed_shows_now_playing(self, panel_mod):
+        embed = panel_mod.build_music_panel_embed(_make_panel_adapter(), 111)
+        assert "Song A" in embed.description
+        assert "Song B" in embed.description
+
+
+class TestPlayMusicForUser:
+    @pytest.mark.asyncio
+    async def test_joins_invokers_channel_then_plays(self):
+        from plugins.platforms.discord.adapter import DiscordAdapter
+        from gateway.config import Platform, PlatformConfig
+        config = PlatformConfig(enabled=True, extra={})
+        config.token = "fake-token"
+        adapter = object.__new__(DiscordAdapter)
+        adapter.platform = Platform.DISCORD
+        adapter.config = config
+        adapter._client = MagicMock()
+        adapter._voice_mixers = {}
+        adapter._music_players = {}
+        adapter._voice_clients = {}
+        adapter._voice_fx_cfg = {}
+        user_channel = SimpleNamespace(id=222, name="General")
+        text_channel = SimpleNamespace(id=999, name="general")
+        adapter.get_user_voice_channel = AsyncMock(return_value=user_channel)
+        adapter.is_in_voice_channel = MagicMock(return_value=False)
+        adapter.join_voice_channel = AsyncMock(return_value=True)
+        adapter.play_music_youtube = AsyncMock(return_value={"ok": True, "status": "playing"})
+        adapter.build_source = MagicMock(
+            return_value=SimpleNamespace(to_dict=lambda: {"chat_id": "999"}))
+
+        result = await adapter.play_music_for_user(
+            111, "https://www.youtube.com/watch?v=abc",
+            user_id=7, user_name="User", channel=text_channel)
+
+        assert result["ok"] is True
+        adapter.join_voice_channel.assert_awaited_once()
+        join_kwargs = adapter.join_voice_channel.await_args.kwargs
+        assert join_kwargs["text_channel_id"] == 999
+        assert join_kwargs["source"] == {"chat_id": "999"}
+        adapter.play_music_youtube.assert_awaited_once()

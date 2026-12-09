@@ -448,6 +448,7 @@ Use these in the Discord text channel where the bot is present:
 /voice leave     Bot disconnects from voice channel
 /voice status    Show voice mode and connected channel
 /music <url>     Play a YouTube link in the voice channel (auto-joins yours)
+/music panel     Post the interactive music button panel
 /music skip|pause|resume|stop|queue|now|volume <0-100>|leave  Music controls
 ```
 
