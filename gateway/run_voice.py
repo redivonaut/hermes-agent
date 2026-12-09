@@ -300,7 +300,7 @@ class GatewayVoiceMixin:
 
     # --- /music (YouTube playback in the bound Discord voice channel) ---
 
-    _MUSIC_VERBS = {"play", "next", "playnext", "search", "skip", "pause", "resume", "back", "previous", "restart", "seek", "forward", "rewind", "undo", "sleep", "stop", "queue", "now", "status", "progress", "volume", "leave", "panel", "loop", "shuffle", "remove", "move", "clear"}
+    _MUSIC_VERBS = {"play", "next", "playnext", "search", "skip", "pause", "resume", "back", "previous", "restart", "seek", "forward", "rewind", "undo", "sleep", "stop", "queue", "now", "status", "progress", "volume", "leave", "panel", "loop", "shuffle", "remove", "move", "clear", "autoplay", "radio", "preset", "audio", "lyrics", "stats", "recent"}
 
     @staticmethod
     async def _music_call(fn, *args, **kwargs):
@@ -312,10 +312,10 @@ class GatewayVoiceMixin:
     @staticmethod
     def _music_error_reply(code: Optional[str]) -> str:
         return t(f"gateway.music.error_{code}") if code in {
-            "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
+            "not_youtube", "unsupported_url", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
             "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
             "invalid_position", "bad_loop_mode", "no_results", "no_previous",
-            "nothing_to_undo", "bad_seek", "bad_sleep",
+            "nothing_to_undo", "bad_seek", "bad_sleep", "bad_preset",
         } else t("gateway.music.error_generic")
 
     @staticmethod
@@ -380,6 +380,11 @@ class GatewayVoiceMixin:
         loop_mode = snapshot.get("loop_mode") if isinstance(snapshot, dict) else None
         if loop_mode and loop_mode != "off":
             lines.append(t("gateway.music.loop_status", mode=loop_mode))
+        if isinstance(snapshot, dict) and snapshot.get("autoplay_enabled"):
+            lines.append(t("gateway.music.autoplay_status_on"))
+        preset = snapshot.get("audio_preset") if isinstance(snapshot, dict) else None
+        if preset and preset != "off":
+            lines.append(t("gateway.music.preset_status", preset=preset))
         if isinstance(snapshot, dict):
             if sleep_line := self._music_sleep_status_line(snapshot):
                 lines.append(sleep_line)
@@ -506,8 +511,36 @@ class GatewayVoiceMixin:
             "shuffle": self._music_shuffle_action,
             "remove": self._music_remove_action,
             "clear": self._music_clear_action,
+            "autoplay": self._music_autoplay_action,
+            "radio": self._music_autoplay_action,
+            "preset": self._music_preset_action,
+            "audio": self._music_preset_action,
+            "lyrics": self._music_lyrics_action,
+            "stats": self._music_stats_action,
+            "recent": self._music_recent_action,
         }
         return await handlers[action](event, adapter, guild_id, arg)
+
+    @staticmethod
+    def _music_looks_like_url(token: str) -> bool:
+        """First-token URL test for play/next: a scheme, a www./known music
+        host, a dotted host with a common TLD, or a direct media file."""
+        text = (token or "").strip().lower()
+        if not text:
+            return False
+        if "://" in text or text.startswith(("www.", "youtube.", "youtu.be")):
+            return True
+        host = text.split("/")[0].split("?")[0].split(":")[0]
+        if any(host.endswith(suffix) for suffix in (
+                "youtube.com", "youtu.be", "soundcloud.com", "bandcamp.com",
+                "open.spotify.com")):
+            return True
+        if any(text.split("?")[0].endswith(ext) for ext in (
+                ".mp3", ".m4a", ".ogg", ".wav", ".flac", ".aac", ".opus", ".webm")):
+            return True
+        parts = host.split(".")
+        return len(parts) >= 2 and parts[-1] in {
+            "com", "net", "org", "io", "co", "me", "fm", "gg", "xyz", "tv", "cc"}
 
     async def _music_resolve_url(self, adapter, arg: str):
         """Playable URL for a play/next argument: the first token when it is
@@ -517,7 +550,7 @@ class GatewayVoiceMixin:
         if not text:
             return None, t("gateway.music.usage")
         first = text.split()[0].strip("<>")
-        if "://" in first or first.lower().startswith(("www.", "youtube.", "youtu.be")):
+        if self._music_looks_like_url(first):
             return first, None
         if not hasattr(adapter, "search_music"):
             return None, t("gateway.music.unsupported")
@@ -758,6 +791,92 @@ class GatewayVoiceMixin:
         duration = self._format_track_duration(
             result.get("sleep_remaining_seconds")) or "?"
         return t("gateway.music.sleep_set", duration=duration)
+
+    async def _music_autoplay_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_autoplay"):
+            return t("gateway.music.unsupported")
+        token = (arg or "").strip().split()[0].lower() if (arg or "").strip() else ""
+        snapshot = adapter.music_status(guild_id)
+        if token == "status":
+            key = ("gateway.music.autoplay_status_on" if snapshot.get("autoplay_enabled")
+                   else "gateway.music.autoplay_status_off")
+            return t(key)
+        if token in {"on", "true", "yes", "1"}:
+            enabled: Optional[bool] = True
+        elif token in {"off", "false", "no", "0"}:
+            enabled = False
+        elif token:
+            return t("gateway.music.error_bad_autoplay")
+        else:
+            enabled = None  # bare /music autoplay toggles
+        result = await self._music_call(adapter.music_autoplay, guild_id, enabled)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        key = ("gateway.music.autoplay_on" if result.get("autoplay_enabled")
+               else "gateway.music.autoplay_off")
+        return t(key)
+
+    async def _music_preset_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_preset"):
+            return t("gateway.music.unsupported")
+        token = (arg or "").strip().split()[0] if (arg or "").strip() else ""
+        if not token:
+            snapshot = adapter.music_status(guild_id)
+            return t("gateway.music.preset_status_now",
+                     preset=snapshot.get("audio_preset") or "off")
+        result = await self._music_call(adapter.music_preset, guild_id, token)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.preset_set", preset=result.get("audio_preset") or token)
+
+    async def _music_lyrics_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_lyrics"):
+            return t("gateway.music.unsupported")
+        result = await self._music_call(adapter.music_lyrics, guild_id)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        lyrics = str(result.get("lyrics") or "").strip()
+        header = t("gateway.music.lyrics_header", title=result.get("title") or "?")
+        if len(lyrics) > 1800:
+            lyrics = lyrics[:1800].rsplit("\n", 1)[0] + "\n" + t("gateway.music.lyrics_truncated")
+        return f"{header}\n{lyrics}"
+
+    def _format_music_stats(self, stats: dict, *, recent_only: bool = False) -> str:
+        recent = stats.get("recent") or []
+        if recent_only:
+            if not recent:
+                return t("gateway.music.stats_no_recent")
+            lines = [t("gateway.music.stats_recent_header")]
+            for i, track in enumerate(recent[:10], 1):
+                lines.append(t("gateway.music.queue_line", position=i,
+                               title=track.get("title") or "?")
+                             + self._music_requester_suffix(track))
+            return "\n".join(lines)
+        lines = [t("gateway.music.stats_total", count=stats.get("total_plays", 0))]
+        for i, track in enumerate((stats.get("top_tracks") or [])[:5], 1):
+            lines.append(t("gateway.music.queue_line", position=i,
+                           title=track.get("title") or "?")
+                         + t("gateway.music.stats_plays", count=track.get("count", 0)))
+        for entry in (stats.get("by_requester") or [])[:5]:
+            name = (entry.get("requested_by_name") or entry.get("requested_by") or "?")
+            safe = str(name).replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+            lines.append(t("gateway.music.stats_requester", name=safe,
+                           count=entry.get("count", 0)))
+        if recent:
+            lines.append(t("gateway.music.stats_recent_header"))
+            for i, track in enumerate(recent[:5], 1):
+                lines.append(t("gateway.music.queue_line", position=i,
+                               title=track.get("title") or "?")
+                             + self._music_requester_suffix(track))
+        return "\n".join(lines)
+
+    async def _music_stats_action(self, event, adapter, guild_id, arg) -> str:
+        snapshot = adapter.music_status(guild_id)
+        return self._format_music_stats(snapshot.get("stats") or {})
+
+    async def _music_recent_action(self, event, adapter, guild_id, arg) -> str:
+        snapshot = adapter.music_status(guild_id)
+        return self._format_music_stats(snapshot.get("stats") or {}, recent_only=True)
 
     @staticmethod
     def _parse_music_duration_token(token: str) -> Optional[float]:

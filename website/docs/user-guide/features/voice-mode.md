@@ -447,12 +447,16 @@ Use these in the Discord text channel where the bot is present:
 /voice channel   Alias for /voice join
 /voice leave     Bot disconnects from voice channel
 /voice status    Show voice mode and connected channel
-/music <url>     Play a YouTube link in the voice channel (auto-joins yours)
+/music <url>     Play a music link (YouTube, SoundCloud, Bandcamp, Spotify, media file) in the voice channel (auto-joins yours)
 /music <terms>   Search YouTube by name and play the top match (or /music search <terms> to list matches)
 /music next <url|terms>  Play something next, after the current track
 /music panel     Post the interactive music button panel
 /music skip|pause|resume|stop|queue|now|loop|shuffle|clear|volume <0-100>|leave  Music controls
 /music back|restart|seek <pos|+/-secs>|forward|rewind|undo|sleep [minutes|track|off]  Previous/restart/seek/undo/sleep timer
+/music autoplay [on|off]  Radio: related tracks keep playing when the queue ends
+/music preset [<off|bass|night|vocal>]  Audio preset (bare shows current)
+/music lyrics     Show the current track's lyrics
+/music stats|recent  Listening stats and recently played tracks
 /music remove <n>  Remove queued track #n
 /music move <from> <to>  Reorder queued tracks
 ```
@@ -482,7 +486,7 @@ When the bot is in a voice channel:
 
 ### Music Playback (`/music`)
 
-`/music <youtube url>` plays YouTube audio into the same voice channel through the voice mixer — Hermes' spoken replies duck the music instead of cutting it off, and `/music play|next|search|skip|pause|resume|back|restart|seek|forward|rewind|undo|sleep|stop|queue|now|loop|shuffle|remove <n>|move <from> <to>|clear|volume|leave` control the per-server queue (50 tracks; playlist links queue their first 25 videos), with progress (elapsed/remaining/queue finish) in status output and a sleep timer (`/music sleep 30|track|off`). Bare search terms (`/music never gonna give you up`) play the top YouTube match, `/music search <terms>` lists matches, and every track start is spoken as "Now playing …" (disable with `discord.voice_fx.music_announce_enabled: false`), and the bot's presence plus the voice channel status show the current track (disable with `discord.voice_fx.music_display_enabled: false`; the channel status needs the bot's Manage Channels permission). The queue, volume, and loop mode persist across gateway restarts. Playback is loudness-normalized, queue lines show who requested each track, music auto-pauses when the voice channel empties, and unloadable tracks are skipped with a notice instead of failing silently. Playback counts as activity, so the inactivity timer won't disconnect the bot mid-track. Control is via the `/music` command (typed or Discord's `/` menu) — the agent has no music tool, so speaking requests in the channel won't drive playback. See [Music playback](../messaging/discord.md#music-playback) for setup.
+`/music <music url>` plays audio from YouTube, SoundCloud, Bandcamp, Spotify (mapped to YouTube matches), direct media files, or search terms into the same voice channel through the voice mixer — Hermes' spoken replies duck the music instead of cutting it off, and `/music play|next|search|skip|pause|resume|back|restart|seek|forward|rewind|undo|sleep|autoplay|preset|lyrics|stats|recent|stop|queue|now|loop|shuffle|remove <n>|move <from> <to>|clear|volume|leave` control the per-server queue (50 tracks; playlist links queue their first 25 videos), with progress (elapsed/remaining/queue finish) in status output, a sleep timer (`/music sleep 30|track|off`), radio autoplay (`/music autoplay on` keeps related tracks playing), and audio presets (`/music preset bass|night|vocal|off`). Bare search terms (`/music never gonna give you up`) play the top YouTube match, `/music search <terms>` lists matches, and every track start is spoken as "Now playing …" (disable with `discord.voice_fx.music_announce_enabled: false`), and the bot's presence plus the voice channel status show the current track (disable with `discord.voice_fx.music_display_enabled: false`; the channel status needs the bot's Manage Channels permission). The queue, volume, loop mode, autoplay/preset settings, and listening stats persist across gateway restarts; played tracks are cached on disk for instant, measured-loudnorm replays (disable with `discord.voice_fx.music_cache_enabled: false`). Playback is loudness-normalized, queue lines show who requested each track, music auto-pauses when the voice channel empties, and unloadable tracks are skipped with a notice instead of failing silently. Playback counts as activity, so the inactivity timer won't disconnect the bot mid-track. Control is via the `/music` command (typed or Discord's `/` menu) — the agent has no music tool, so speaking requests in the channel won't drive playback. See [Music playback](../messaging/discord.md#music-playback) for setup.
 
 ### Echo Prevention
 

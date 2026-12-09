@@ -186,6 +186,9 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
         ("platform.discord.command.music.choice_seek", "seek"),
         ("platform.discord.command.music.choice_undo", "undo"),
         ("platform.discord.command.music.choice_sleep", "sleep"),
+        ("platform.discord.command.music.choice_autoplay", "autoplay"),
+        ("platform.discord.command.music.choice_preset", "preset"),
+        ("platform.discord.command.music.choice_lyrics", "lyrics"),
         ("platform.discord.command.music.choice_next", "next"),
         ("platform.discord.command.music.choice_loop", "loop"),
         ("platform.discord.command.music.choice_shuffle", "shuffle"),
@@ -3799,9 +3802,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         player = players.get(guild_id)
         if player is None:
             cfg = getattr(self, "_voice_fx_cfg", {}) or {}
+            state_path = self._music_state_path(guild_id)
+            cache_dir = (state_path.parent / "cache"
+                         if state_path is not None
+                         and cfg.get("music_cache_enabled", True) else None)
             player = _music_player_module().MusicPlayer(
                 self, guild_id, volume=float(cfg.get("music_gain", 0.9)),
-                state_path=self._music_state_path(guild_id))
+                state_path=state_path, cache_dir=cache_dir)
             players[guild_id] = player
         return player
 
@@ -3887,15 +3894,28 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             cfg = getattr(self, "_voice_fx_cfg", {}) or {}
             return {"current": None, "paused": False,
                     "volume": float(cfg.get("music_gain", 0.9)), "queue": [],
-                    "loop_mode": "off", "last_skipped": None,
+                    "loop_mode": "off", "autoplay_enabled": False,
+                    "audio_preset": "off",
+                    "stats": {"total_plays": 0, "top_tracks": [],
+                              "by_requester": [], "recent": []},
+                    "last_skipped": None,
                     "last_error_code": None, "position_seconds": 0.0,
                     "remaining_seconds": None, "queue_remaining_seconds": None,
                     "sleep_remaining_seconds": None, "sleep_after_track": False}
         snapshot = player.snapshot()
-        for track in [snapshot.get("current"), *(snapshot.get("queue") or [])]:
+        stats = snapshot.get("stats") or {}
+        stat_tracks = [entry for entry in stats.get("top_tracks") or []
+                       if isinstance(entry, dict)]
+        stat_tracks += [entry for entry in stats.get("recent") or []
+                        if isinstance(entry, dict)]
+        for track in [snapshot.get("current"), *(snapshot.get("queue") or []), *stat_tracks]:
             if track and track.get("requested_by"):
                 track["requested_by_name"] = self._music_requester_name(
                     guild_id, track.get("requested_by"))
+        for entry in stats.get("by_requester") or []:
+            if isinstance(entry, dict) and entry.get("requested_by"):
+                entry["requested_by_name"] = self._music_requester_name(
+                    guild_id, entry.get("requested_by"))
         return snapshot
 
     def music_set_volume(self, guild_id: int, volume: float) -> dict[str, Any]:
@@ -3970,6 +3990,37 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     def music_sleep_off(self, guild_id: int) -> dict[str, Any]:
         return self._music_player_for(guild_id).clear_sleep_timer()
 
+    def music_autoplay(self, guild_id: int, enabled: Optional[bool] = None) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).set_autoplay(enabled)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_preset(self, guild_id: int, preset: Optional[str] = None) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).set_audio_preset(preset)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    async def music_lyrics(self, guild_id: int) -> dict[str, Any]:
+        """Lyrics for the current track (captions first, then LRCLIB)."""
+        player = self._music_player_for(guild_id)
+        track = player.current
+        if track is None:
+            return {"ok": False, "error_code": "nothing_playing"}
+        module = _music_player_module()
+        try:
+            text = await asyncio.to_thread(module.fetch_lyrics, track)
+        except Exception as e:  # health: allow BLE001 -- lyrics lookup is best-effort
+            return self._music_error(e)
+        if not text:
+            return {"ok": False, "error_code": "no_results"}
+        return {"ok": True, "title": track.title, "lyrics": text}
+
+    def music_stats(self, guild_id: int) -> dict[str, Any]:
+        snapshot = self.music_status(guild_id)
+        return {"ok": True, "stats": snapshot.get("stats") or {}}
+
     def _music_requester_name(self, guild_id: int, requested_by: Any) -> Optional[str]:
         """Display name for a track's requester id, from the guild/member cache."""
         if not requested_by:
@@ -4039,13 +4090,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             announced = self._music_announced = {}
         if url and announced.get(guild_id) == url:
             return False
-        name = None
-        if track.get("requested_by"):
-            name = self._music_requester_name(guild_id, track.get("requested_by"))
-        if name and name != "someone":
-            text = t("gateway.music.announce_now_playing_by", title=title, name=name)
-        else:
-            text = t("gateway.music.announce_now_playing", title=title)
+        # Spoken title only: drop "(Official Video)"-style release noise the
+        # same way search queries are cleaned; requester names aren't spoken.
+        cleaner = getattr(_music_player_module(), "_clean_search_title", None)
+        spoken = cleaner(title) if callable(cleaner) else title
+        text = t("gateway.music.announce_now_playing", title=spoken or title)
         try:
             pcm = await asyncio.to_thread(self._synth_speech_pcm, text)
         except Exception as e:  # health: allow BLE001 -- announcement failures must never affect playback
@@ -4102,6 +4151,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         presence_name: Optional[str] = None
         if current:
             title = str(current.get("title") or "?")
+            # Display shares the spoken-title cleaning: no "(Official Video)".
+            cleaner = getattr(_music_player_module(), "_clean_search_title", None)
+            if callable(cleaner):
+                title = cleaner(title) or title
             prefix = "⏸ " if snapshot.get("paused") else "🎵 "
             status_text = (prefix + title)[:500]
             presence_name = title[:128]
@@ -4114,7 +4167,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 except Exception:  # health: allow BLE001 -- display lookup is cosmetic
                     continue
                 if other:
-                    presence_name = str(other.get("title") or "?")[:128]
+                    other_title = str(other.get("title") or "?")
+                    cleaner = getattr(_music_player_module(), "_clean_search_title", None)
+                    if callable(cleaner):
+                        other_title = cleaner(other_title) or other_title
+                    presence_name = other_title[:128]
                     break
         return status_text, presence_name
 

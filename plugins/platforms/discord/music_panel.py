@@ -3,7 +3,8 @@ from __future__ import annotations
 """Interactive /music control panel for Discord.
 
 One persistent view (re-registered on every connect) with buttons + a volume
-select, plus a modal that asks for a YouTube link. Callbacks act on the
+select, arranged in semantic rows (add / transport / seek / queue+system).
+Callbacks act on the
 guild of the interaction and are gated by the adapter's live allowlist; the
 panel embed is re-rendered from the player snapshot after each action.
 """
@@ -15,14 +16,46 @@ import discord
 
 from agent.i18n import t
 
+try:
+    from music_player import _clean_search_title
+except ImportError:  # package-relative load (same fallback as the adapter)
+    try:
+        from .music_player import _clean_search_title
+    except ImportError:
+        _clean_search_title = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 _ERROR_CODES = {
-    "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
-    "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
-    "not_in_voice", "join_failed", "invalid_position", "bad_loop_mode", "no_results",
-    "no_previous", "nothing_to_undo", "bad_seek", "bad_sleep",
+    "not_youtube", "unsupported_url", "bad_url", "extract_failed", "yt_dlp_missing",
+    "queue_full", "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected",
+    "numpy_missing", "not_in_voice", "join_failed", "invalid_position",
+    "bad_loop_mode", "no_results", "no_previous", "nothing_to_undo", "bad_seek",
+    "bad_sleep", "bad_preset",
 }
+
+# Panel layout: Discord allows 5 action rows; the volume select owns the last
+# one, so buttons live in four semantic groups (add / transport / seek /
+# queue+destructive), ordered left-to-right as listed.
+_PANEL_ROWS = {
+    "music_panel:play": 0, "music_panel:search": 0,
+    "music_panel:next": 0, "music_panel:queue": 0,
+    "music_panel:back": 1, "music_panel:pause": 1,
+    "music_panel:resume": 1, "music_panel:skip": 1,
+    "music_panel:seek_back10": 2, "music_panel:restart": 2,
+    "music_panel:seek_fwd10": 2, "music_panel:undo": 2,
+    "music_panel:loop": 3, "music_panel:shuffle": 3,
+    "music_panel:clear": 3, "music_panel:stop": 3, "music_panel:leave": 3,
+    "music_panel:volume": 4,
+}
+_PANEL_ORDER = [
+    "music_panel:play", "music_panel:search", "music_panel:next",
+    "music_panel:queue", "music_panel:back", "music_panel:pause",
+    "music_panel:resume", "music_panel:skip", "music_panel:seek_back10",
+    "music_panel:restart", "music_panel:seek_fwd10", "music_panel:undo",
+    "music_panel:loop", "music_panel:shuffle", "music_panel:clear",
+    "music_panel:stop", "music_panel:leave", "music_panel:volume",
+]
 
 
 def error_text(code: Optional[str]) -> str:
@@ -38,6 +71,19 @@ def _fmt_duration(duration: Any) -> str:
     hours, rem = divmod(total, 3600)
     minutes, seconds = divmod(rem, 60)
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+def _panel_title(track: dict) -> str:
+    """Panel display title: release noise stripped, markdown-escaped, and
+    linked to the track page when it has an http(s) URL."""
+    title = str(track.get("title") or "?")
+    if callable(_clean_search_title):
+        title = _clean_search_title(title) or title
+    label = title.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    url = track.get("url")
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        return f"[{label}]({url})"
+    return label
 
 
 def _requester_suffix(track: dict) -> str:
@@ -56,7 +102,7 @@ def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[
     lines: list[str] = []
     if current:
         dur = _fmt_duration(current.get("duration"))
-        line = t("gateway.music.now_playing", title=current.get("title") or "?")
+        line = t("gateway.music.now_playing", title=_panel_title(current))
         if dur:
             line += f" ({dur})"
         line += _requester_suffix(current)
@@ -73,7 +119,7 @@ def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[
         lines.append(t("platform.discord.music_panel.idle"))
     for i, track in enumerate(queue[:queue_limit], 1):
         dur = _fmt_duration(track.get("duration"))
-        line = t("gateway.music.queue_line", position=i, title=track.get("title") or "?")
+        line = t("gateway.music.queue_line", position=i, title=_panel_title(track))
         if dur:
             line += f" ({dur})"
         line += _requester_suffix(track)
@@ -100,8 +146,13 @@ def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[
     last_skipped = snapshot.get("last_skipped")
     if last_skipped:
         lines.append(t("platform.discord.music_panel.last_skipped_line",
-                       title=last_skipped.get("title") or "?",
+                       title=_panel_title(last_skipped),
                        reason=error_text(last_skipped.get("error_code"))))
+    if snapshot.get("autoplay_enabled"):
+        lines.append(t("platform.discord.music_panel.autoplay_line"))
+    preset = snapshot.get("audio_preset")
+    if preset and preset != "off":
+        lines.append(t("platform.discord.music_panel.preset_line", preset=preset))
     volume = snapshot.get("volume", 0.9)
     lines.append(t("platform.discord.music_panel.volume_line",
                    percent=round(float(volume) * 100)))
@@ -109,11 +160,17 @@ def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[
 
 
 def build_music_panel_embed(adapter: Any, guild_id: int) -> discord.Embed:
-    return discord.Embed(
+    embed = discord.Embed(
         title=t("platform.discord.music_panel.title"),
         description="\n".join(status_lines(adapter, guild_id, queue_limit=5)),
         color=discord.Color.blurple(),
     )
+    snapshot = adapter.music_status(guild_id)
+    current = snapshot.get("current") if isinstance(snapshot, dict) else None
+    thumbnail = current.get("thumbnail") if isinstance(current, dict) else None
+    if isinstance(thumbnail, str) and thumbnail.startswith(("http://", "https://")):
+        embed.set_thumbnail(url=thumbnail)
+    return embed
 
 
 async def _gate(adapter: Any, interaction: discord.Interaction) -> bool:
@@ -142,6 +199,19 @@ class MusicPanelView(discord.ui.View):
         super().__init__(timeout=None)
         self._adapter = adapter
         self._last_messages: dict[int, discord.Message] = {}
+        # Assign the semantic rows + left-to-right order. discord.py snapshots
+        # each item's rendered row when it is added, so re-add the items in
+        # display order with ``row`` preset instead of relying on the class
+        # body's definition order.
+        order = {custom_id: index for index, custom_id in enumerate(_PANEL_ORDER)}
+        ordered = sorted(
+            self.children,
+            key=lambda child: order.get(getattr(child, "custom_id", None), len(order)))
+        for child in list(self.children):
+            self.remove_item(child)
+        for child in ordered:
+            child.row = _PANEL_ROWS.get(getattr(child, "custom_id", None), 0)
+            self.add_item(child)
 
     def remember_message(self, guild_id: int, message: discord.Message) -> None:
         self._last_messages[int(guild_id)] = message
@@ -354,7 +424,7 @@ class MusicUrlModal(discord.ui.Modal):
         self._play_next = bool(play_next)
         self.url_input = discord.ui.TextInput(
             label=t("platform.discord.music_panel.url_label"),
-            placeholder="https://www.youtube.com/watch?v=...",
+            placeholder="Paste a music link (YouTube, SoundCloud, Spotify...)",
             required=True,
             style=discord.TextStyle.short,
             max_length=500,

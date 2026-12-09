@@ -82,8 +82,8 @@ class TestNormalizeYouTubeUrl:
         assert mp.normalize_youtube_url(raw) == (expected, is_playlist)
 
     @pytest.mark.parametrize("raw,code", [
-        ("https://vimeo.com/12345", "not_youtube"),
-        ("https://example.com/watch?v=x", "not_youtube"),
+        ("https://vimeo.com/12345", "unsupported_url"),
+        ("https://example.com/watch?v=x", "unsupported_url"),
         ("https://www.youtube.com/feed/subscriptions", "bad_url"),
         ("https://www.youtube.com/playlist", "bad_url"),
         ("ftp://www.youtube.com/watch?v=x", "bad_url"),
@@ -93,6 +93,122 @@ class TestNormalizeYouTubeUrl:
         with pytest.raises(mp.MusicPlaybackError) as exc:
             mp.normalize_youtube_url(raw)
         assert exc.value.code == code
+
+
+class TestNormalizeMediaUrl:
+    @pytest.mark.parametrize("raw,expected,is_playlist", [
+        ("https://soundcloud.com/artist/track-one",
+         "https://soundcloud.com/artist/track-one", False),
+        ("soundcloud.com/artist/sets/mix",
+         "https://soundcloud.com/artist/sets/mix", True),
+        ("https://artist.bandcamp.com/track/song",
+         "https://artist.bandcamp.com/track/song", False),
+        ("https://artist.bandcamp.com/album/record",
+         "https://artist.bandcamp.com/album/record", True),
+        ("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=xyz",
+         "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", False),
+        ("https://open.spotify.com/intl-en/playlist/37i9dQZF1DXcBWIGoYBM5M",
+         "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", True),
+        ("https://files.example.com/song.mp3?dl=1",
+         "https://files.example.com/song.mp3?dl=1", False),
+        ("http://192.168.1.20/music/song.flac",
+         "http://192.168.1.20/music/song.flac", False),
+    ])
+    def test_supported_sources_normalize(self, raw, expected, is_playlist):
+        assert mp.normalize_media_url(raw) == (expected, is_playlist)
+
+    @pytest.mark.parametrize("raw,code", [
+        ("http://127.0.0.1/song.mp3", "unsupported_url"),
+        ("http://169.254.169.254/latest/meta-data", "unsupported_url"),
+        ("https://user:pass@soundcloud.com/artist/track", "bad_url"),
+        ("https://soundcloud.com/", "unsupported_url"),
+        ("https://open.spotify.com/artist/abc", "bad_url"),
+    ])
+    def test_unsupported_or_blocked_rejected(self, raw, code):
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            mp.normalize_media_url(raw)
+        assert exc.value.code == code
+
+
+class TestSpotifyAndLyricsHelpers:
+    def test_spotify_track_maps_via_oembed_to_youtube(self, monkeypatch):
+        monkeypatch.setattr(mp, "_spotify_oembed",
+                            lambda url: {"title": "Never Gonna Give You Up"})
+        monkeypatch.setattr(
+            mp, "search_tracks",
+            lambda q, limit=5: [mp.Track("Rick Astley - Never Gonna Give You Up",
+                                         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                                         duration=213)])
+        track = mp.extract_single_track(
+            "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+        assert track.url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+    def test_parse_spotify_embed_tracklist(self):
+        html = ('<script id="__NEXT_DATA__" type="application/json">{"x":{"trackList":'
+                '[{"title":"DtMF","subtitle":"Bad Bunny"},'
+                '{"title":"Song","subtitle":"Artist"}]}}</script>')
+        assert mp._parse_spotify_embed_tracks(html) == [
+            ("Bad Bunny", "DtMF"), ("Artist", "Song")]
+        assert mp._parse_spotify_embed_tracks("<html>no data</html>") == []
+
+    def test_related_tracks_filters_seed_dupes_and_shorts(self, monkeypatch):
+        seed = mp.Track("Seed", "https://www.youtube.com/watch?v=seed", duration=100)
+        monkeypatch.setattr(mp, "extract_playlist_tracks", lambda url, limit=25: [
+            seed,
+            mp.Track("Good", "https://www.youtube.com/watch?v=good", duration=180),
+            mp.Track("Good dup", "https://www.youtube.com/watch?v=good", duration=180),
+            mp.Track("Short", "https://www.youtube.com/watch?v=short", duration=5),
+            mp.Track("Seen", "https://www.youtube.com/watch?v=seen", duration=180),
+        ])
+        out = mp.related_tracks(seed, exclude_urls={"https://www.youtube.com/watch?v=seen"})
+        assert [(t.title, t.autoplay) for t in out] == [("Good", True)]
+
+    def test_vtt_and_synced_lyrics_cleanup(self):
+        vtt = ("WEBVTT\n\n00:00.000 --> 00:02.000\nHello <b>wor</b>ld\n\n"
+               "00:02.000 --> 00:04.000\nHello world again\n\n"
+               "00:04.000 --> 00:06.000\nSame line\n\n00:06.000 --> 00:08.000\nSame line\n")
+        assert mp._parse_vtt_text(vtt) == "Hello world again\nSame line"
+        assert mp._strip_synced_timestamps("[00:01.00]Sing <00:02.00>loud") == "Sing loud"
+
+    def test_fetch_lyrics_falls_back_to_lrclib(self, monkeypatch):
+        monkeypatch.setattr(mp, "_fetch_youtube_subtitles", lambda track: None)
+        monkeypatch.setattr(mp, "_fetch_lrclib_lyrics", lambda track: "la la la")
+        track = mp.Track("Song", "https://www.youtube.com/watch?v=x")
+        assert mp.fetch_lyrics(track) == "la la la"
+        monkeypatch.setattr(mp, "_fetch_lrclib_lyrics", lambda track: None)
+        assert mp.fetch_lyrics(track) is None
+
+    def test_track_thumbnail_picked_and_derived(self):
+        picked = mp._track_from_info(
+            {"title": "Song", "webpage_url": "https://www.youtube.com/watch?v=abc",
+             "thumbnails": [{"url": "https://img.example/small.jpg", "width": 120},
+                            {"url": "https://img.example/big.jpg", "width": 1280}]},
+            "https://www.youtube.com/watch?v=abc")
+        assert picked.thumbnail == "https://img.example/big.jpg"
+        derived = mp._track_from_info(
+            {"title": "Song", "webpage_url": "https://youtu.be/dQw4w9WgXcQ"},
+            "https://youtu.be/dQw4w9WgXcQ")
+        assert derived.thumbnail == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        plain = mp._track_from_info(
+            {"title": "Song", "webpage_url": "https://artist.bandcamp.com/track/x"},
+            "https://artist.bandcamp.com/track/x")
+        assert plain.thumbnail is None
+
+    def test_audio_presets_and_measured_loudnorm(self):
+        assert mp.normalize_audio_preset("Boost") == "bass"
+        assert mp.normalize_audio_preset("bogus") is None
+        bass_argv = mp.build_ffmpeg_argv("ffmpeg", "https://media.example.com/x.opus",
+                                         preset="bass")
+        assert "bass=g=10" in bass_argv[bass_argv.index("-af") + 1]
+        assert "-reconnect" in bass_argv  # remote input keeps reconnect flags
+        local_argv = mp.build_ffmpeg_argv("ffmpeg", "C:/cache/x.m4a")
+        assert "-reconnect" not in local_argv  # local cache files reject them
+        measured = {"input_i": "-20.0", "input_tp": "-1.0", "input_lra": "8.0",
+                    "input_thresh": "-30.0", "target_offset": "4.0"}
+        chain = mp.audio_filter_chain("off", measured)
+        assert "measured_I=-20.0" in chain and "linear=true" in chain
+        night = mp.audio_filter_chain("night", measured)
+        assert "dynaudnorm" in night  # measured path only upgrades the plain preset
 
 
 class TestSearchTracks:
@@ -305,18 +421,29 @@ class TestMusicPlayer:
         assert player.resume()["ok"] is True
         result = await player.stop()
         assert result["cleared"] == 1
-        assert player.snapshot() == {"current": None, "paused": False, "volume": player.volume,
-                                     "queue": [], "loop_mode": "off", "last_skipped": None,
-                                     "last_error_code": None, "position_seconds": 0.0,
-                                     "remaining_seconds": None, "queue_remaining_seconds": 0.0,
-                                     "sleep_remaining_seconds": None, "sleep_after_track": False}
+        played = {"title": "Song aaa", "url": "https://www.youtube.com/watch?v=aaa",
+                  "duration": 187, "requested_by": None, "uploader": None,
+                  "source": None, "autoplay": False, "thumbnail": None}
+        assert player.snapshot() == {
+            "current": None, "paused": False, "volume": player.volume,
+            "queue": [], "loop_mode": "off", "autoplay_enabled": False,
+            "audio_preset": "off",
+            "stats": {"total_plays": 1,
+                      "top_tracks": [{"title": "Song aaa",
+                                      "url": "https://www.youtube.com/watch?v=aaa",
+                                      "count": 1}],
+                      "by_requester": [], "recent": [played]},
+            "last_skipped": None,
+            "last_error_code": None, "position_seconds": 0.0,
+            "remaining_seconds": None, "queue_remaining_seconds": 0.0,
+            "sleep_remaining_seconds": None, "sleep_after_track": False}
 
     @pytest.mark.asyncio
-    async def test_enqueue_rejects_non_youtube(self, fake_player_env):
+    async def test_enqueue_rejects_unsupported_source(self, fake_player_env):
         player, _adapter = fake_player_env
         with pytest.raises(mp.MusicPlaybackError) as exc:
             await player.enqueue("https://vimeo.com/123")
-        assert exc.value.code == "not_youtube"
+        assert exc.value.code == "unsupported_url"
 
     def test_ffmpeg_argv_normalizes_loudness(self):
         argv = mp.build_ffmpeg_argv("ffmpeg", "https://stream.example/x")
@@ -583,6 +710,121 @@ class TestMusicPlayer:
             player.set_sleep_minutes(0)
         assert exc.value.code == "bad_sleep"
 
+    @pytest.mark.asyncio
+    async def test_autoplay_radio_refills_drained_queue(self, fake_player_env, monkeypatch):
+        player, adapter = fake_player_env
+        mixer = adapter._voice_mixers[111]
+        monkeypatch.setattr(mp, "related_tracks", lambda seed, exclude=None, limit=5: [
+            mp.Track("Radio One", "https://www.youtube.com/watch?v=rad1", duration=187),
+            mp.Track("Radio Two", "https://www.youtube.com/watch?v=rad2", duration=187),
+        ])
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="seed track started")
+        assert player.set_autoplay(True)["autoplay_enabled"] is True
+        assert player.snapshot()["autoplay_enabled"] is True
+        await _pump_until(lambda: player.current and player.current.title == "Radio One",
+                          mixer, "radio refills after seed drains")
+        assert player.current.autoplay is True
+        assert [t["title"] for t in player.snapshot()["queue"]] == ["Radio Two"]
+        await async_wait_until(
+            lambda: player.snapshot()["stats"]["total_plays"] >= 2,
+            what="radio play recorded")
+        stats = player.snapshot()["stats"]
+        assert stats["total_plays"] >= 2
+        assert stats["recent"][0]["title"] == "Radio One"
+        assert stats["top_tracks"][0]["count"] >= 1
+        assert player.set_autoplay(False)["autoplay_enabled"] is False
+        await player.stop()
+
+    @pytest.mark.asyncio
+    async def test_next_track_stream_is_prefetched(self, fake_player_env, monkeypatch):
+        player, adapter = fake_player_env
+        mixer = adapter._voice_mixers[111]
+        calls: list[str] = []
+
+        def counting_resolve(url):
+            calls.append(url)
+            return "fake-stream"
+
+        monkeypatch.setattr(mp, "resolve_stream_url", counting_resolve)
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await player.enqueue("https://www.youtube.com/watch?v=bbb")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        await async_wait_until(
+            lambda: "https://www.youtube.com/watch?v=bbb" in player._stream_cache,
+            what="next stream prefetched during playback")
+        await _pump_until(lambda: player.current and player.current.title == "Song bbb",
+                          mixer, "advance to prefetched track")
+        assert calls.count("https://www.youtube.com/watch?v=bbb") == 1
+        await async_wait_until(
+            lambda: player.snapshot()["stats"]["total_plays"] >= 2,
+            what="second play recorded")
+        await player.stop()
+
+    @pytest.mark.asyncio
+    async def test_audio_preset_applies_and_validates(self, fake_player_env):
+        player, adapter = fake_player_env
+        mixer = adapter._voice_mixers[111]
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="track started")
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            player.set_audio_preset("loud")
+        assert exc.value.code == "bad_preset"
+        result = player.set_audio_preset("boost")
+        assert result["audio_preset"] == "bass"
+        assert player.snapshot()["audio_preset"] == "bass"
+        await _pump_until(lambda: len(_FakeProc.instances) >= 2, mixer,
+                          "preset restarts the producer")
+        argv = _FakeProc.instances[-1].argv
+        assert "bass=g=10" in argv[argv.index("-af") + 1]
+        assert player.set_audio_preset("off")["audio_preset"] == "off"
+        await player.stop()
+
+    @pytest.mark.asyncio
+    async def test_download_cache_replays_from_disk(self, mixer_mod, monkeypatch, tmp_path):
+        _FakeProc.instances.clear()
+        monkeypatch.setattr(
+            mp, "extract_single_track",
+            lambda url: mp.Track(title=f"Song {url.rsplit('=', 1)[-1]}", url=url, duration=187))
+        resolve_calls: list[str] = []
+
+        def counting_resolve(url):
+            resolve_calls.append(url)
+            return "fake-stream"
+
+        monkeypatch.setattr(mp, "resolve_stream_url", counting_resolve)
+        monkeypatch.setattr(mp.subprocess, "Popen", _FakeProc)
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+
+        def fake_download(url, cache):
+            path = cache / f"{mp.cache_key_for_url(url)}.m4a"
+            path.write_bytes(b"fake-audio")
+            return path
+
+        monkeypatch.setattr(mp, "download_to_cache", fake_download)
+        adapter = _FakeAdapter(mixer_mod)
+        player = mp.MusicPlayer(adapter, 111, cache_dir=cache_dir)
+        url = "https://www.youtube.com/watch?v=aaa"
+        await player.enqueue(url)
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first play started")
+        await async_wait_until(lambda: mp.find_cached_track(cache_dir, url) is not None,
+                               what="cache warmed in background")
+        await player.stop()
+        resolve_calls.clear()
+        _FakeProc.instances.clear()
+        await player.enqueue(url)
+        await async_wait_until(lambda: len(_FakeProc.instances) >= 1,
+                               what="cached replay producer started")
+        argv = _FakeProc.instances[-1].argv
+        assert any(str(cache_dir) in str(part) for part in argv)
+        assert resolve_calls == []
+        await player.stop()
+
 
 # =====================================================================
 # Gateway /music handler
@@ -674,7 +916,15 @@ def _make_music_adapter():
         "paused": False, "volume": 0.9, "loop_mode": "track", "last_skipped": None,
         "position_seconds": 12.0, "remaining_seconds": 175.0,
         "queue_remaining_seconds": 240.0, "sleep_remaining_seconds": None,
-        "sleep_after_track": False,
+        "sleep_after_track": False, "autoplay_enabled": False, "audio_preset": "off",
+        "stats": {"total_plays": 3,
+                  "top_tracks": [{"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
+                                  "count": 2}],
+                  "by_requester": [{"requested_by": "user1",
+                                    "requested_by_name": "Alice", "count": 3}],
+                  "recent": [{"title": "Song A",
+                              "url": "https://www.youtube.com/watch?v=a",
+                              "requested_by_name": "Alice"}]},
         "queue": [{"title": "Song B", "url": "https://www.youtube.com/watch?v=b",
                    "duration": 65, "requested_by_name": "Bob"}]})
     adapter.music_set_volume = MagicMock(return_value={"ok": True, "volume": 0.5})
@@ -699,6 +949,10 @@ def _make_music_adapter():
         "ok": True, "sleep_remaining_seconds": None, "sleep_after_track": True})
     adapter.music_sleep_off = MagicMock(return_value={
         "ok": True, "sleep_remaining_seconds": None, "sleep_after_track": False})
+    adapter.music_autoplay = MagicMock(return_value={"ok": True, "autoplay_enabled": True})
+    adapter.music_preset = MagicMock(return_value={"ok": True, "audio_preset": "bass"})
+    adapter.music_lyrics = AsyncMock(return_value={
+        "ok": True, "title": "Song A", "lyrics": "la la la"})
     adapter.search_music = AsyncMock(return_value={"ok": True, "results": [
         {"title": "Top Hit", "url": "https://www.youtube.com/watch?v=top",
          "duration": 200, "requested_by": None},
@@ -887,6 +1141,32 @@ class TestMusicCommand:
         assert "Queue finishes in ~4:00" in now_text
 
     @pytest.mark.asyncio
+    async def test_autoplay_preset_lyrics_stats(self, runner):
+        adapter = _make_music_adapter()
+        self._wire(runner, _make_music_event("/music autoplay on"), adapter)
+
+        async def cmd(text):
+            return await runner._handle_music_command(_make_music_event(text))
+
+        assert "Autoplay on" in await cmd("/music autoplay on")
+        assert adapter.music_autoplay.call_args.args == (111, True)
+        await cmd("/music radio off")
+        assert adapter.music_autoplay.call_args.args == (111, False)
+        assert "autoplay on" in await cmd("/music autoplay bogus")
+
+        assert "bass" in await cmd("/music preset bass")
+        assert adapter.music_preset.call_args.args == (111, "bass")
+        assert "off" in await cmd("/music preset")
+
+        assert "la la la" in await cmd("/music lyrics")
+        adapter.music_lyrics.assert_awaited()
+
+        stats_text = await cmd("/music stats")
+        assert "3 track play" in stats_text and "Song A" in stats_text
+        assert "Alice" in stats_text
+        assert "Recently played" in await cmd("/music recent")
+
+    @pytest.mark.asyncio
     async def test_error_code_mapping(self, runner):
         adapter = _make_music_adapter()
         adapter.play_music_youtube = AsyncMock(
@@ -970,12 +1250,13 @@ def _make_panel_adapter(allowed=True):
     adapter = SimpleNamespace()
     adapter._is_allowed_user = lambda uid, guild=None, is_dm=False: allowed
     adapter.music_status = lambda gid: {
-        "current": {"title": "Song A", "url": "https://www.youtube.com/watch?v=a", "duration": 187,
-                    "requested_by_name": "Alice"},
+        "current": {"title": "Song A (Official Video)", "url": "https://www.youtube.com/watch?v=a",
+                    "duration": 187, "requested_by_name": "Alice",
+                    "thumbnail": "https://i.ytimg.com/vi/a/hqdefault.jpg"},
         "paused": False, "volume": 0.9, "loop_mode": "off", "last_skipped": None,
         "position_seconds": 65.0, "remaining_seconds": 122.0,
         "queue_remaining_seconds": 187.0, "sleep_remaining_seconds": None,
-        "sleep_after_track": False,
+        "sleep_after_track": False, "autoplay_enabled": True, "audio_preset": "bass",
         "queue": [{"title": "Song B", "url": "https://www.youtube.com/watch?v=b", "duration": 65,
                    "requested_by_name": "Bob"}]}
     adapter.music_skip = AsyncMock(return_value={"ok": True, "title": "Song A"})
@@ -1127,6 +1408,27 @@ class TestMusicPanel:
         assert "requested by Bob" in embed.description
         assert "1:05 / 3:07" in embed.description and "2:02 left" in embed.description
         assert "Queue finishes in ~3:07" in embed.description
+        assert "Autoplay on" in embed.description
+        assert "Preset: bass" in embed.description
+        assert "[Song A](https://www.youtube.com/watch?v=a)" in embed.description
+        assert "[Song B](https://www.youtube.com/watch?v=b)" in embed.description
+        assert "(Official Video)" not in embed.description
+        assert embed.thumbnail.url == "https://i.ytimg.com/vi/a/hqdefault.jpg"
+
+    def test_panel_rows_are_grouped(self, panel_mod):
+        view = panel_mod.build_music_panel_view(_make_panel_adapter())
+        rows = {c.custom_id: c.row for c in view.children}
+        assert rows["music_panel:play"] == 0 and rows["music_panel:queue"] == 0
+        assert rows["music_panel:back"] == 1 and rows["music_panel:skip"] == 1
+        assert rows["music_panel:seek_back10"] == 2
+        assert rows["music_panel:restart"] == 2 and rows["music_panel:undo"] == 2
+        assert rows["music_panel:loop"] == 3 and rows["music_panel:leave"] == 3
+        assert rows["music_panel:volume"] == 4
+        first_row = [c.custom_id for c in view.children if c.row == 0]
+        assert first_row == ["music_panel:play", "music_panel:search",
+                             "music_panel:next", "music_panel:queue"]
+        components = view.to_components()
+        assert [len(row["components"]) for row in components] == [4, 4, 4, 5, 1]
 
     @pytest.mark.asyncio
     async def test_control_buttons(self, panel_mod):
@@ -1302,6 +1604,7 @@ class TestMusicAnnounce:
 
         def _fake(text=None, output_path=None, **kwargs):
             assert text and "Song A" in text
+            assert "Official" not in text and "requested by" not in text.lower()
             path = output_path or str(tmp_path / "tts.mp3")
             with open(path, "wb") as fh:
                 fh.write(b"fake-mp3")
@@ -1317,7 +1620,7 @@ class TestMusicAnnounce:
         self._fake_tts(monkeypatch, tmp_path)
         mixer = MagicMock()
         adapter = self._make_announce_adapter(mixer)
-        track = {"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
+        track = {"title": "Song A (Official Video)", "url": "https://www.youtube.com/watch?v=a",
                  "requested_by": "42"}
         assert await adapter._announce_music_track(111, track) is True
         mixer.play_speech.assert_called_once()
@@ -1346,7 +1649,7 @@ class TestMusicAnnounce:
 class TestMusicNowPlayingDisplay:
     def _make_display_adapter(self):
         base = TestMusicAdapterTier1()
-        state = {"title": "Song A", "paused": False}
+        state = {"title": "Song A (Official Video)", "paused": False}
 
         def _snapshot():
             current = None
