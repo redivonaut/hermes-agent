@@ -3803,9 +3803,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if player is None:
             cfg = getattr(self, "_voice_fx_cfg", {}) or {}
             state_path = self._music_state_path(guild_id)
+            # Download cache is opt-in (off by default): no on-disk audio
+            # copies unless the operator sets music_cache_enabled: true.
             cache_dir = (state_path.parent / "cache"
                          if state_path is not None
-                         and cfg.get("music_cache_enabled", True) else None)
+                         and cfg.get("music_cache_enabled", False) else None)
             player = _music_player_module().MusicPlayer(
                 self, guild_id, volume=float(cfg.get("music_gain", 0.9)),
                 state_path=state_path, cache_dir=cache_dir)
