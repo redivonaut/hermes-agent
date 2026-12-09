@@ -200,3 +200,56 @@ def test_probe_ignores_an_inert_falsy_disabled(hermes_home):
 
     # v46 leaves a falsy `disabled` alone (the runtime never read it), so there is nothing to do.
     assert migration_due(_latest(), _latest()) is False
+
+
+# ---------------------------------------------------------------------------
+# `hermes doctor` and `hermes profile create` ask the same gate
+# ---------------------------------------------------------------------------
+
+
+def test_doctor_reports_and_fixes_a_current_stamped_config(hermes_home, capsys):
+    from hermes_cli.doctor_config import _drift_config_version
+    from hermes_cli.doctor_report import Finding
+
+    _stamped_config(hermes_home, DISABLED_SERVER)
+    finding = Finding()
+    _drift_config_version(finding, False, hermes_home / "config.yaml")
+    assert "a migration step is due" in capsys.readouterr().out
+    assert finding.issues, "plain doctor must point at --fix"
+
+    fixed = Finding()
+    _drift_config_version(fixed, True, hermes_home / "config.yaml")
+    assert fixed.fixed == 1
+    _assert_demo_turned_off(hermes_home)
+
+    clean = Finding()
+    _drift_config_version(clean, False, hermes_home / "config.yaml")
+    assert not clean.issues and "up to date" in capsys.readouterr().out
+
+
+def test_profile_create_repairs_a_copied_current_stamped_config(hermes_home):
+    from hermes_cli.profiles_config import _migrate_profile_config_if_outdated
+
+    profile = hermes_home / "profiles" / "copy"
+    profile.mkdir(parents=True)
+    _stamped_config(profile, DISABLED_SERVER)
+
+    _migrate_profile_config_if_outdated(profile)
+
+    _assert_demo_turned_off(profile)
+
+
+def test_probe_does_not_count_a_failing_stamp_independent_step_as_due(hermes_home, monkeypatch):
+    """A process that cannot run a step (the installer's publish stage lacks ``tools``) must not
+    send a clean current-stamped file into a real pass that fails the same way."""
+    from hermes_cli import config_migrations
+    from hermes_cli.config_migrations import migration_due
+
+    def unimportable_step(config, results, quiet):
+        raise ModuleNotFoundError("No module named 'tools'")
+
+    monkeypatch.setattr(config_migrations, "MIGRATIONS", tuple(
+        (version, unimportable_step if version == 46 else step) for version, step in config_migrations.MIGRATIONS))
+    _stamped_config(hermes_home)
+
+    assert migration_due(_latest(), _latest()) is False
