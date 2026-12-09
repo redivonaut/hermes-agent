@@ -417,3 +417,34 @@ class TestMusicCommand:
         cmd = resolve_command("music")
         assert cmd is not None and cmd.busy_policy == "dispatch" and cmd.gateway_only
         assert "music" in runner._gateway_plain_command_handlers()
+
+    @pytest.mark.asyncio
+    async def test_numpy_missing_error_mapping(self, runner):
+        adapter = _make_music_adapter()
+        adapter.play_music_youtube = AsyncMock(
+            return_value={"ok": False, "error_code": "numpy_missing"})
+        event = _make_music_event("/music https://www.youtube.com/watch?v=abc")
+        self._wire(runner, event, adapter)
+        assert "numpy" in await runner._handle_music_command(event)
+
+
+class TestMusicNumpyGuard:
+    @pytest.mark.asyncio
+    async def test_play_music_youtube_without_numpy_errors_cleanly(self, monkeypatch):
+        """Regression: without numpy the mixer died on its first frame and
+        playback was silently absent; the adapter must refuse up front."""
+        monkeypatch.setitem(sys.modules, "numpy", None)
+        from plugins.platforms.discord.adapter import DiscordAdapter
+        from gateway.config import Platform, PlatformConfig
+        config = PlatformConfig(enabled=True, extra={})
+        config.token = "fake-token"
+        adapter = object.__new__(DiscordAdapter)
+        adapter.platform = Platform.DISCORD
+        adapter.config = config
+        adapter._client = MagicMock()
+        adapter._voice_mixers = {}
+        adapter._music_players = {}
+        adapter._voice_clients = {111: SimpleNamespace(is_connected=lambda: True)}
+        adapter._voice_fx_cfg = {}
+        result = await adapter.play_music_youtube(111, "https://www.youtube.com/watch?v=abc")
+        assert result == {"ok": False, "error_code": "numpy_missing"}

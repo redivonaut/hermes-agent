@@ -13,6 +13,7 @@ Uses discord.py library for:
 import asyncio
 import datetime as dt
 import hashlib
+import importlib.util
 import inspect
 import json
 import logging
@@ -3490,8 +3491,23 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._ambient_pcm_cache = pcm
         return pcm
 
+    @staticmethod
+    def _numpy_available() -> bool:
+        try:
+            return importlib.util.find_spec("numpy") is not None
+        except (ImportError, AttributeError, ValueError):
+            return False
+
     async def _install_voice_mixer(self, guild_id: int, vc, *, ambient: bool = True) -> None:
         """Install a VoiceMixer on the VC; one ``vc.play(mixer)`` runs for the whole connection."""
+        if not self._numpy_available():
+            # Without numpy the mixer dies on its first frame (discord.py logs a
+            # stream error and playback goes silent); refusing here leaves the
+            # legacy one-shot TTS path usable and the failure diagnosable.
+            logger.error(
+                "Voice mixer needs numpy (guild=%d); run `hermes pm install --extra discord` "
+                "on the host and restart the gateway", guild_id)
+            return
         VoiceMixer = _voice_mixer_module().VoiceMixer
         mixer = VoiceMixer(
             ambient_gain=float(self._voice_fx_cfg.get("ambient_gain", 0.18)),
@@ -3747,6 +3763,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         """Enqueue a YouTube link on the guild's music player (installing the
         voice mixer on the live connection first when voice_fx never did)."""
         try:
+            if not self._numpy_available():
+                return {"ok": False, "error_code": "numpy_missing"}
             if guild_id not in getattr(self, "_voice_mixers", {}):
                 vc = getattr(self, "_voice_clients", {}).get(guild_id)
                 if vc is None or not vc.is_connected():

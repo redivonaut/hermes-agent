@@ -313,7 +313,7 @@ class GatewayVoiceMixin:
     def _music_error_reply(code: Optional[str]) -> str:
         return t(f"gateway.music.error_{code}") if code in {
             "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
-            "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected",
+            "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
         } else t("gateway.music.error_generic")
 
     @staticmethod

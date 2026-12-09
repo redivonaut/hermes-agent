@@ -365,7 +365,7 @@ wake = [
 # deliberately NOT in [all] (see tests/test_project_metadata.py's
 # lazy_covered_extras list — keep that list in sync when adding here).
 telegram = ["python-telegram-bot[webhooks]==22.8"]
-discord = ["discord.py[voice]==2.7.1", "yt-dlp>=2026.11.23,<2027"]
+discord = ["discord.py[voice]==2.7.1", "yt-dlp>=2026.11.23,<2027", "numpy==2.5.4"]
 # stt-whisper + audio-io compose [voice] (faster-whisper / sounddevice / numpy).
 stt-whisper = [
   "faster-whisper==1.2.1; (platform_machine != 'ARM64' or sys_platform != 'win32') and (platform_machine != 'x86_64' or platform_system != 'Darwin') and sys_platform != 'android'",

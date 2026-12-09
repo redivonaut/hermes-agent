@@ -656,6 +656,7 @@ gateway:
     error_no_mixer: "The voice mixer isn't running — join the voice channel with /voice join first."
     error_ffmpeg_missing: "ffmpeg wasn't found on the host, so music can't play."
     error_not_connected: "I'm not in a voice channel. Join one, then try again."
+    error_numpy_missing: "Music needs `numpy`, which isn't installed in the gateway's environment. Run `hermes pm install --extra discord` on the host, then restart the gateway."
     error_generic: "Music playback failed unexpectedly."
   yolo:
     disabled: "⚠️ YOLO mode **OFF** for this session — dangerous commands will require approval."
