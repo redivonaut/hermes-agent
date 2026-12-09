@@ -554,8 +554,8 @@ class MusicPlayer:
         """Restore queue/volume/loop from ``state_path`` when present.
 
         A track that was current at save time goes back to the head of the
-        queue (nothing is playing until someone resumes/plays), so playback
-        order survives a restart without auto-starting audio.
+        queue, so playback order survives a restart; the adapter's session
+        restore (or a manual resume/play) starts the supervisor from there.
         """
         try:
             data = json.loads(self._state_path.read_text(encoding="utf-8"))
@@ -583,6 +583,7 @@ class MusicPlayer:
         preset = normalize_audio_preset(data.get("audio_preset"))
         if preset:
             self.audio_preset = preset
+        self.paused = bool(data.get("paused"))
         stats = data.get("stats")
         if isinstance(stats, dict):
             total = stats.get("total_plays")
@@ -616,6 +617,7 @@ class MusicPlayer:
         data = {"version": 2, "guild_id": self.guild_id,
                 "current": self.current.to_dict() if self.current else None,
                 "queue": [t.to_dict() for t in self._queue],
+                "paused": bool(self.paused),
                 "volume": self.volume, "loop_mode": self.loop_mode,
                 "autoplay_enabled": self.autoplay_enabled,
                 "lyrics_sync_enabled": self.lyrics_sync_enabled,
@@ -864,6 +866,7 @@ class MusicPlayer:
             if self._queue and (self._supervisor is None or self._supervisor.done()):
                 if self._mixer() is None:
                     raise MusicPlaybackError("no_mixer")
+                self.paused = False
                 self._stop_requested = False
                 self._supervisor = asyncio.ensure_future(self._run())
                 self._notify_state_change("queue_changed", self._queue[0])

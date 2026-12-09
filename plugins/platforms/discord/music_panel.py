@@ -148,18 +148,14 @@ def _radio_readout(snapshot: dict) -> str:
 
 
 def _lyrics_panel_lines(snapshot: dict) -> list[str]:
-    """Synced-lyrics window lines for the radio code block (▶ = current)."""
-    window = snapshot.get("lyrics_window") or []
-    if window:
-        out = [t("platform.discord.music_panel.lyrics_sync_header")]
-        for item in window:
-            if not isinstance(item, dict):
-                continue
-            # Inside a code fence brackets/backticks in the lyric itself are
-            # literal; only a stray backtick could break the fence, so drop it.
-            text = str(item.get("text") or "").replace("`", "").strip() or "♪"
-            out.append(f"▶ {text}" if item.get("current") else f"  {text}")
-        return out
+    """The single current synced-lyric line for the radio code block."""
+    for item in snapshot.get("lyrics_window") or []:
+        if not isinstance(item, dict) or not item.get("current"):
+            continue
+        # Inside a code fence brackets/backticks in the lyric itself are
+        # literal; only a stray backtick could break the fence, so drop it.
+        text = str(item.get("text") or "").replace("`", "").strip() or "♪"
+        return [f"▶ {text}"]
     if snapshot.get("lyrics_state") == "pending":
         return [t("platform.discord.music_panel.lyrics_sync_loading")]
     return [t("platform.discord.music_panel.lyrics_sync_unavailable")]
@@ -416,6 +412,9 @@ class MusicPanelView(discord.ui.View):
         by_id = {getattr(c, "custom_id", None): c for c in self.children}
         playing = snapshot.get("current") is not None
         paused = bool(snapshot.get("paused"))
+        # A restored queue (post-restart) has no current track yet, but the
+        # toggle can still start it — that is a Resume, not a Pause.
+        startable = playing or bool(snapshot.get("queue"))
 
         def _set_disabled(custom_id: str, disabled: bool) -> None:
             item = by_id.get(custom_id)
@@ -426,10 +425,11 @@ class MusicPanelView(discord.ui.View):
             _set_disabled(custom_id, not playing)
         toggle = by_id.get("music_panel:pause")
         if toggle is not None:
-            toggle.disabled = not playing
-            toggle.label = "Resume" if paused else "Pause"
-            toggle.emoji = discord.PartialEmoji(name="▶️" if paused else "⏸️")
-            toggle.style = (discord.ButtonStyle.success if paused
+            toggle.disabled = not startable
+            resume = paused or not playing
+            toggle.label = "Resume" if resume else "Pause"
+            toggle.emoji = discord.PartialEmoji(name="▶️" if resume else "⏸️")
+            toggle.style = (discord.ButtonStyle.success if resume
                             else discord.ButtonStyle.secondary)
         lyrics_item = by_id.get("music_panel:lyrics")
         if lyrics_item is not None:
@@ -571,8 +571,9 @@ class MusicPanelView(discord.ui.View):
     @discord.ui.button(label="Pause", custom_id="music_panel:pause",
                        emoji="⏸️", style=discord.ButtonStyle.secondary)
     async def pause_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Single toggle: pauses while playing, resumes while paused (the
-        # label/emoji/style are flipped by _sync_dynamic_controls).
+        # Single toggle: pauses while playing, resumes while paused (or
+        # starts a restored queue); label/emoji/style flip in
+        # _sync_dynamic_controls.
         if not await _gate(self._adapter, interaction):
             return
         guild_id = interaction.guild.id
@@ -583,15 +584,19 @@ class MusicPanelView(discord.ui.View):
             logger.debug("[Discord] music panel pause-toggle status failed", exc_info=True)
             snapshot = {}
         paused = bool(snapshot.get("paused")) if isinstance(snapshot, dict) else False
+        has_current = isinstance(snapshot, dict) and snapshot.get("current") is not None
+        # Resume intent: explicitly paused, or nothing loaded but a restored
+        # queue waiting to start (post-restart panel).
+        resume = paused or not has_current
         try:
-            if paused:
+            if resume:
                 result = await _maybe_await(self._adapter.music_resume(guild_id))
             else:
                 result = await _maybe_await(self._adapter.music_pause(guild_id))
         except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py
             logger.debug("[Discord] music panel pause-toggle action failed", exc_info=True)
             result = {"ok": False, "error_code": "generic"}
-        key = "gateway.music.resumed" if paused else "gateway.music.paused"
+        key = "gateway.music.resumed" if resume else "gateway.music.paused"
         if result.get("ok"):
             await _reply_ephemeral(interaction, deferred,
                                    t(key, title=result.get("title") or "?"))

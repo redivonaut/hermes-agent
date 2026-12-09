@@ -660,6 +660,21 @@ class TestMusicPlayer:
         assert [t["title"] for t in snap["queue"]] == ["Song aaa", "Song bbb", "Song ccc"]
 
     @pytest.mark.asyncio
+    async def test_paused_state_persists_for_restart(self, fake_player_env, tmp_path):
+        _player, adapter = fake_player_env
+        state = tmp_path / "music" / "111.json"
+        player = mp.MusicPlayer(adapter, 111, state_path=state)
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="track started")
+        assert player.pause()["ok"] is True
+        restored = mp.MusicPlayer(adapter, 111, state_path=state)
+        snap = restored.snapshot()
+        assert snap["current"] is None and snap["paused"] is True
+        assert [t["title"] for t in snap["queue"]] == ["Song aaa"]
+        await player.stop()
+
+    @pytest.mark.asyncio
     async def test_unloadable_track_is_skipped_and_recorded(self, fake_player_env, monkeypatch):
         player, adapter = fake_player_env
         def _resolve(url):
@@ -1683,3 +1698,131 @@ class TestMusicPanelStaleSweep:
         bot_text.delete.assert_not_awaited()
         user_panel.delete.assert_not_awaited()
         assert remembered == [(111, new_message)]
+
+
+class TestMusicSessionRestore:
+    """Gateway-restart restore: rejoin the persisted voice channel, reattach
+    the panel, and auto-resume only when unpaused with a human present."""
+
+    def _make_restore_adapter(self, tmp_path, *, paused=False, humans=True):
+        from plugins.platforms.discord.adapter import DiscordAdapter
+        from gateway.config import Platform, PlatformConfig
+
+        config = PlatformConfig(enabled=True, extra={})
+        config.token = "fake-token"
+        adapter = object.__new__(DiscordAdapter)
+        adapter.platform = Platform.DISCORD
+        adapter.config = config
+        bot_id = 999999
+
+        vc = SimpleNamespace(is_connected=lambda: True, channel=None)
+        members = [SimpleNamespace(id=bot_id, bot=True)]
+        if humans:
+            members.append(SimpleNamespace(id=42, bot=False))
+        vc_channel = SimpleNamespace(
+            id=777, guild=SimpleNamespace(id=111), members=members,
+            connect=AsyncMock(return_value=vc))
+        vc.channel = vc_channel
+        text_channel = SimpleNamespace(id=555, guild=SimpleNamespace(id=111))
+        panel_message = SimpleNamespace(
+            id=888, delete=AsyncMock(), edit=AsyncMock(), channel=text_channel)
+        text_channel.fetch_message = AsyncMock(return_value=panel_message)
+
+        fake_player = SimpleNamespace(
+            paused=paused,
+            snapshot=lambda: {"current": None,
+                              "queue": [{"title": "Song A"}],
+                              "paused": paused},
+            resume=MagicMock(return_value={"ok": True, "title": "Song A"}))
+        remembered = []
+
+        def _remain(gid, msg):
+            remembered.append((gid, msg))
+
+        fake_view = SimpleNamespace(
+            panel_message=lambda gid: None,
+            remember_message=_remain,
+            refresh_guild=AsyncMock())
+        channels = {777: vc_channel, 555: text_channel}
+        adapter._client = SimpleNamespace(
+            user=SimpleNamespace(id=bot_id),
+            get_channel=lambda cid: channels.get(cid),
+            get_guild=lambda gid: SimpleNamespace(id=gid))
+        adapter._voice_clients = {}
+        adapter._voice_mixers = {}
+        adapter._voice_text_channels = {}
+        adapter._voice_receivers = {}
+        adapter._voice_listen_tasks = {}
+        adapter._voice_timeout_tasks = {}
+        adapter._voice_sources = {}
+        adapter._voice_locks = {}
+        adapter._voice_fx_cfg = {}
+        adapter._music_players = {111: fake_player}
+        adapter._music_panels = {"111": {"channel_id": 555, "message_id": 888}}
+        adapter._music_voice_sessions = {
+            "111": {"voice_channel_id": 777, "text_channel_id": 555}}
+        adapter._music_state_dir = tmp_path / "discord-music"
+        adapter._music_panel_view_obj = fake_view
+        adapter._reset_voice_timeout = lambda gid: None
+        adapter._ensure_music_mixer = AsyncMock(return_value=True)
+        adapter._update_music_now_playing_display = AsyncMock()
+        adapter.discard_pending_voice_input = MagicMock()
+        return adapter, vc_channel, vc, fake_player, fake_view, remembered
+
+    @pytest.mark.asyncio
+    async def test_restore_rejoins_resumes_and_reattaches_panel(self, tmp_path):
+        adapter, vc_channel, vc, fake_player, fake_view, remembered = \
+            self._make_restore_adapter(tmp_path)
+        await adapter._restore_music_sessions()
+        vc_channel.connect.assert_awaited_once()
+        assert adapter._voice_clients[111] is vc
+        fake_player.resume.assert_called_once_with()
+        adapter._ensure_music_mixer.assert_awaited_once_with(111)
+        fake_view.refresh_guild.assert_awaited()
+        assert [msg.id for _gid, msg in remembered] == [888]
+
+    @pytest.mark.asyncio
+    async def test_restore_stays_silent_when_paused_or_empty(self, tmp_path):
+        for kwargs in ({"paused": True}, {"humans": False}):
+            adapter, vc_channel, _vc, fake_player, fake_view, _rem = \
+                self._make_restore_adapter(tmp_path, **kwargs)
+            await adapter._restore_music_sessions()
+            vc_channel.connect.assert_awaited_once()
+            fake_player.resume.assert_not_called()
+            fake_view.refresh_guild.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_join_records_voice_session(self, tmp_path):
+        adapter, vc_channel, _vc, _player, _view, _rem = \
+            self._make_restore_adapter(tmp_path)
+        adapter._music_voice_sessions = {}
+        assert await adapter.join_voice_channel(vc_channel, text_channel_id=555) is True
+        assert adapter._music_voice_sessions == {
+            "111": {"voice_channel_id": 777, "text_channel_id": 555}}
+
+    @pytest.mark.asyncio
+    async def test_leave_clears_record_unless_teardown(self, tmp_path):
+        adapter, _ch, _vc, _player, _view, _rem = self._make_restore_adapter(tmp_path)
+        adapter.delete_music_panel = AsyncMock(return_value=True)
+
+        async def _leave(close_mock):
+            adapter._music_players = {111: SimpleNamespace(close=close_mock)}
+            adapter._voice_clients = {111: SimpleNamespace(
+                is_connected=lambda: True, is_playing=lambda: False,
+                disconnect=AsyncMock())}
+            adapter._voice_text_channels = {111: 555}
+            await adapter.leave_voice_channel(111)
+
+        adapter._disconnecting = False
+        close1 = AsyncMock()
+        await _leave(close1)
+        close1.assert_awaited_once_with(teardown=False)
+        assert "111" not in adapter._music_voice_sessions
+
+        adapter._music_voice_sessions["111"] = {
+            "voice_channel_id": 777, "text_channel_id": 555}
+        adapter._disconnecting = True
+        close2 = AsyncMock()
+        await _leave(close2)
+        close2.assert_awaited_once_with(teardown=True)
+        assert adapter._music_voice_sessions["111"]["voice_channel_id"] == 777

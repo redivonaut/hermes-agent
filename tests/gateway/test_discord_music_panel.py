@@ -347,9 +347,11 @@ class TestMusicPanel:
                            {"text": "sing [along] now", "current": True},
                            {"text": "next line", "current": False}])
         embed = panel_mod.build_music_panel_embed(adapter, 111)
-        assert "♪ SYNCED LYRICS" in embed.description
+        # One line only: the current lyric, no header/context lines.
         assert "▶ sing [along] now" in embed.description
-        assert "  previous line" in embed.description and "  next line" in embed.description
+        assert "previous line" not in embed.description
+        assert "next line" not in embed.description
+        assert "SYNCED LYRICS" not in embed.description
 
         adapter.music_status = status_with(
             lyrics_sync_enabled=True, lyrics_state="pending", lyrics_window=[])
@@ -489,6 +491,42 @@ class TestMusicPanel:
         interaction = _make_panel_interaction()
         await _panel_child(view, "music_panel:pause").callback(interaction)
         adapter.music_resume.assert_called_once_with(111)
+        assert "Resumed" in _reply_text(interaction)
+
+    def test_restored_queue_syncs_resume_toggle(self, panel_mod):
+        # Post-restart: no current track, but a restored queue is waiting —
+        # the toggle must offer Resume (start the queue head), not sit
+        # disabled as Pause.
+        adapter = _make_panel_adapter()
+        original_status = adapter.music_status
+        adapter.music_status = lambda gid: {
+            **original_status(gid), "current": None, "paused": False,
+            "queue": [{"title": "Restored Song",
+                       "url": "https://www.youtube.com/watch?v=r",
+                       "duration": 10, "requested_by_name": "Alice"}]}
+        view = panel_mod.build_music_panel_view(adapter)
+        view._sync_dynamic_controls(111)
+        toggle = _panel_child(view, "music_panel:pause")
+        assert toggle.disabled is False
+        assert toggle.label == "Resume"
+        assert toggle.style == panel_mod.discord.ButtonStyle.success
+        # Playback-only controls still require a loaded track.
+        assert _panel_child(view, "music_panel:skip").disabled is True
+
+    @pytest.mark.asyncio
+    async def test_pause_toggle_starts_restored_queue(self, panel_mod):
+        adapter = _make_panel_adapter()
+        original_status = adapter.music_status
+        adapter.music_status = lambda gid: {
+            **original_status(gid), "current": None, "paused": False,
+            "queue": [{"title": "Restored Song",
+                       "url": "https://www.youtube.com/watch?v=r",
+                       "duration": 10, "requested_by_name": "Alice"}]}
+        view = panel_mod.build_music_panel_view(adapter)
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:pause").callback(interaction)
+        adapter.music_resume.assert_called_once_with(111)
+        adapter.music_pause.assert_not_called()
         assert "Resumed" in _reply_text(interaction)
 
     @pytest.mark.asyncio

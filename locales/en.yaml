@@ -1424,7 +1424,6 @@ platform:
       sleep_modal_title: "Sleep timer"
       sleep_label: "Minutes, 'track', or 'off'"
       more_title: "⚙️ More music controls"
-      lyrics_sync_header: "♪ SYNCED LYRICS"
       lyrics_sync_loading: "♪ loading synced lyrics…"
       lyrics_sync_unavailable: "♪ no synced lyrics for this track"
     security:

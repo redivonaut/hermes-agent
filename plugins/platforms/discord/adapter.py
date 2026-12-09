@@ -1590,6 +1590,15 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if guild_id not in bot_guild_ids:
                     return
                 if member == adapter_self._client.user:
+                    # The bot itself: a manual disconnect/kick ends the
+                    # restart-restore intent; a move updates the channel to
+                    # rejoin on the next restart.
+                    if after.channel is None and before.channel is not None:
+                        adapter_self._forget_music_voice_session(guild_id)
+                    elif after.channel is not None and before.channel != after.channel:
+                        adapter_self._remember_music_voice_session(
+                            guild_id, after.channel.id,
+                            adapter_self._voice_text_channels.get(guild_id))
                     return
                 joined = before.channel is None and after.channel is not None
                 left = before.channel is not None and after.channel is None
@@ -1646,6 +1655,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._start_liveness_probe()
             # Plugin-registered native handlers (discord.py Bot — add_listener()/event hooks).
             self._wire_plugin_handlers(self._client)
+            self._schedule_music_session_restore()
             return True
         except TimeoutError:
             logger.error("[%s] Timeout waiting for connection to Discord", self.name, exc_info=True)
@@ -3634,11 +3644,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     await existing.move_to(channel)
                 self._reset_voice_timeout(guild_id)
                 self._bind_voice_text_channel(guild_id, text_channel_id, source)
+                self._remember_music_voice_session(guild_id, channel.id, text_channel_id)
                 return True
             vc = await channel.connect()
             self._voice_clients[guild_id] = vc
             self._reset_voice_timeout(guild_id)
             self._bind_voice_text_channel(guild_id, text_channel_id, source)
+            self._remember_music_voice_session(guild_id, channel.id, text_channel_id)
             try:
                 receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
                 receiver.start()
@@ -3701,6 +3713,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             # removes it. Gateway teardown (disconnect) keeps it so panels
             # survive restarts.
             if not getattr(self, "_disconnecting", False):
+                # An explicit leave ends the restart-restore intent too;
+                # gateway teardown (above) keeps both panel and record.
+                self._forget_music_voice_session(guild_id)
                 try:
                     await self.delete_music_panel(guild_id)
                 except Exception:  # health: allow BLE001 -- panel cleanup is cosmetic
@@ -4419,6 +4434,146 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         forget = getattr(view, "forget_message", None) if view is not None else None
         if callable(forget):
             forget(int(guild_id))
+
+    # --- Voice-session persistence + restart restore ---------------------
+    # Where the bot was in voice, so a gateway restart can rejoin and resume
+    # instead of leaving the queue/panel stranded. Explicit leaves and
+    # manual disconnects clear the record; gateway teardown keeps it.
+
+    def _music_voice_sessions_path(self):
+        state_path = self._music_state_path(0)
+        return state_path.parent / "voice-sessions.json" if state_path is not None else None
+
+    def _music_voice_store(self) -> dict:
+        store = getattr(self, "_music_voice_sessions", None)
+        if store is not None:
+            return store
+        store = {}
+        path = self._music_voice_sessions_path()
+        if path is not None and path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for gid, entry in data.items():
+                        if isinstance(entry, dict):
+                            try:
+                                store[str(int(gid))] = {
+                                    "voice_channel_id": int(entry["voice_channel_id"]),
+                                    "text_channel_id": (
+                                        int(entry["text_channel_id"])
+                                        if entry.get("text_channel_id") is not None else None)}
+                            except (KeyError, TypeError, ValueError):
+                                continue
+            except Exception:  # health: allow BLE001 -- voice-session locations are best-effort
+                logger.debug("[Discord] music voice sessions load failed", exc_info=True)
+        self._music_voice_sessions = store
+        return store
+
+    def _persist_music_voice_sessions(self) -> None:
+        path = self._music_voice_sessions_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._music_voice_store(), sort_keys=True),
+                           encoding="utf-8")
+            tmp.replace(path)
+        except Exception:  # health: allow BLE001 -- voice-session persistence is cosmetic
+            logger.debug("[Discord] music voice sessions persist failed", exc_info=True)
+
+    def _remember_music_voice_session(self, guild_id: int, voice_channel_id: int,
+                                       text_channel_id: Optional[int] = None) -> None:
+        """Record the bot's voice channel for restart restore (best-effort)."""
+        store = self._music_voice_store()
+        key = str(int(guild_id))
+        if text_channel_id is None:
+            text_channel_id = (store.get(key) or {}).get("text_channel_id")
+        store[key] = {
+            "voice_channel_id": int(voice_channel_id),
+            "text_channel_id": (int(text_channel_id)
+                                 if text_channel_id is not None else None)}
+        self._persist_music_voice_sessions()
+
+    def _forget_music_voice_session(self, guild_id: int) -> None:
+        self._music_voice_store().pop(str(int(guild_id)), None)
+        self._persist_music_voice_sessions()
+
+    def _vc_has_humans(self, channel) -> bool:
+        bot_id = getattr(getattr(getattr(self, "_client", None), "user", None), "id", None)
+        for member in getattr(channel, "members", []) or []:
+            if getattr(member, "bot", False):
+                continue
+            if bot_id is not None and getattr(member, "id", None) == bot_id:
+                continue
+            return True
+        return False
+
+    def _schedule_music_session_restore(self) -> None:
+        """After (re)connect: rejoin persisted voice sessions and reattach
+        panels (their embeds are pre-restart snapshots until refreshed)."""
+        if not self._music_voice_store() and not self._music_panels_store():
+            return
+        task = getattr(self, "_music_restore_task", None)
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._music_restore_task = loop.create_task(self._restore_music_sessions())
+
+    async def _restore_music_sessions(self) -> None:
+        try:
+            voice_store = {str(g): dict(e) for g, e in self._music_voice_store().items()}
+            guild_ids = list(dict.fromkeys(
+                [int(g) for g in voice_store]
+                + [int(g) for g in self._music_panels_store()]))
+            for guild_id in guild_ids:
+                try:
+                    await self._restore_music_session(guild_id, voice_store.get(str(guild_id)))
+                except Exception:  # health: allow BLE001 -- one guild's restore must not block the rest
+                    logger.debug("[Discord] music session restore failed (guild=%s)",
+                                 guild_id, exc_info=True)
+        except Exception:  # health: allow BLE001 -- session restore is best-effort; manual play still works
+            logger.debug("[Discord] music session restore failed", exc_info=True)
+
+    async def _restore_music_session(self, guild_id: int, entry) -> None:
+        joined = False
+        channel = None
+        if entry is not None:
+            if not self._client:
+                return
+            channel = self._client.get_channel(entry["voice_channel_id"])
+            if channel is None:
+                try:
+                    channel = await self._client.fetch_channel(entry["voice_channel_id"])
+                except Exception:  # health: allow BLE001 -- transient fetch failure keeps the record for the next restart
+                    logger.debug("[Discord] music restore channel fetch failed (guild=%s)",
+                                 guild_id, exc_info=True)
+                    return
+            if channel is None or not callable(getattr(channel, "connect", None)):
+                logger.debug("[Discord] music restore channel unavailable (guild=%s)", guild_id)
+                return
+            joined = await self.join_voice_channel(
+                channel, text_channel_id=entry.get("text_channel_id"))
+            if not joined:
+                return
+        player = self._music_player_for(guild_id)
+        snapshot = player.snapshot()
+        # Reattach + re-render the persisted panel before resuming, so it
+        # shows the restored state instead of the pre-restart snapshot.
+        await self._music_state_changed(guild_id, "queue_changed", None, None)
+        if not joined or player.paused:
+            return
+        if not (snapshot.get("current") or snapshot.get("queue")):
+            return
+        if not self._vc_has_humans(channel):
+            return
+        result = await self.music_resume(guild_id)
+        if result.get("ok"):
+            logger.info("[Discord] music session restored (guild=%s, track=%s)",
+                        guild_id, result.get("title"))
 
     def _music_bot_in_vc(self, guild_id: int) -> bool:
         try:
