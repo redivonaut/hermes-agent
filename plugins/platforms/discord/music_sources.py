@@ -4,8 +4,9 @@ from __future__ import annotations
 
 Supported sources: YouTube (watch/Shorts/Live/youtu.be/music, playlist),
 SoundCloud tracks/sets, Bandcamp track/album pages, Spotify
-track/episode/album/playlist (mapped to YouTube matches at extraction
-time), and direct media-file URLs. Split out of music_player.py to keep
+track/episode links (mapped to YouTube matches at extraction time;
+album/playlist links are unsupported), and direct media-file URLs. Split
+out of music_player.py to keep
 that file under the line cap; the player imports what it uses and tests
 import this module directly.
 """
@@ -159,8 +160,8 @@ def normalize_media_url(raw: str) -> tuple[str, bool]:
 
     Supported: YouTube (a watch URL carrying ``list=`` still reduces to the
     single video), SoundCloud tracks/sets, Bandcamp track/album pages,
-    Spotify track/episode/album/playlist (mapped to YouTube matches at
-    extraction time), and direct media-file URLs. Raises
+    Spotify track/episode links (mapped to YouTube matches at extraction
+    time), and direct media-file URLs. Raises
     :class:`MusicPlaybackError` (``unsupported_url`` / ``bad_url``).
     """
     text = (raw or "").strip().strip("<>").split()[0] if (raw or "").strip() else ""
@@ -197,7 +198,8 @@ def normalize_media_url(raw: str) -> tuple[str, bool]:
         if len(parts) >= 2 and parts[0] in ("track", "episode"):
             return f"https://open.spotify.com/{parts[0]}/{parts[1]}", False
         if len(parts) >= 2 and parts[0] in ("album", "playlist"):
-            return f"https://open.spotify.com/{parts[0]}/{parts[1]}", True
+            # Expanding these needs Spotify embed-page scraping (removed).
+            raise MusicPlaybackError("unsupported_url")
         raise MusicPlaybackError("bad_url")
     if not path.strip("/"):
         raise MusicPlaybackError("unsupported_url")

@@ -109,8 +109,6 @@ class TestNormalizeMediaUrl:
          "https://artist.bandcamp.com/album/record", True),
         ("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=xyz",
          "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", False),
-        ("https://open.spotify.com/intl-en/playlist/37i9dQZF1DXcBWIGoYBM5M",
-         "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", True),
         ("https://files.example.com/song.mp3?dl=1",
          "https://files.example.com/song.mp3?dl=1", False),
         ("http://192.168.1.20/music/song.flac",
@@ -125,6 +123,9 @@ class TestNormalizeMediaUrl:
         ("https://user:pass@soundcloud.com/artist/track", "bad_url"),
         ("https://soundcloud.com/", "unsupported_url"),
         ("https://open.spotify.com/artist/abc", "bad_url"),
+        ("https://open.spotify.com/intl-en/playlist/37i9dQZF1DXcBWIGoYBM5M",
+         "unsupported_url"),
+        ("https://open.spotify.com/album/4aawyAECe9O1MOo6OqEVdX", "unsupported_url"),
     ])
     def test_unsupported_or_blocked_rejected(self, raw, code):
         with pytest.raises(mp.MusicPlaybackError) as exc:
@@ -181,13 +182,13 @@ class TestSpotifyAndLyricsHelpers:
             "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
         assert track.url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
-    def test_parse_spotify_embed_tracklist(self):
-        html = ('<script id="__NEXT_DATA__" type="application/json">{"x":{"trackList":'
-                '[{"title":"DtMF","subtitle":"Bad Bunny"},'
-                '{"title":"Song","subtitle":"Artist"}]}}</script>')
-        assert mp._parse_spotify_embed_tracks(html) == [
-            ("Bad Bunny", "DtMF"), ("Artist", "Song")]
-        assert mp._parse_spotify_embed_tracks("<html>no data</html>") == []
+    def test_spotify_playlist_extraction_unsupported(self):
+        # Expanding Spotify albums/playlists would require embed-page
+        # scraping (removed); track/episode mapping via oEmbed stays.
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            mp.extract_playlist_tracks("https://open.spotify.com/playlist/abc")
+        assert exc.value.code == "unsupported_url"
+        assert not hasattr(mp, "_parse_spotify_embed_tracks")
 
     def test_related_tracks_filters_seed_dupes_and_shorts(self, monkeypatch):
         seed = mp.Track("Seed", "https://www.youtube.com/watch?v=seed", duration=100)
@@ -225,13 +226,14 @@ class TestSpotifyAndLyricsHelpers:
         assert early and all(not current for _, current in early)
         assert ml.synced_lyric_window([], 3.0) == []
 
-    def test_fetch_lyrics_falls_back_to_lrclib(self, monkeypatch):
-        monkeypatch.setattr(mp, "_fetch_youtube_subtitles", lambda track: None)
-        monkeypatch.setattr(mp, "_fetch_lrclib_lyrics", lambda track: "la la la")
+    def test_fetch_timed_lyrics_from_lrclib_synced(self, monkeypatch):
+        monkeypatch.setattr(
+            mp, "_fetch_lrclib_payload",
+            lambda track: {"syncedLyrics": "[00:01.00]la\n[00:05.00]lo"})
         track = mp.Track("Song", "https://www.youtube.com/watch?v=x")
-        assert mp.fetch_lyrics(track) == "la la la"
-        monkeypatch.setattr(mp, "_fetch_lrclib_lyrics", lambda track: None)
-        assert mp.fetch_lyrics(track) is None
+        assert mp.fetch_timed_lyrics(track) == [(1.0, "la"), (5.0, "lo")]
+        # The plain-text full-lyrics dump path is gone (synced panel only).
+        assert not hasattr(mp, "fetch_lyrics")
 
     def test_track_thumbnail_picked_and_derived(self):
         picked = mp._track_from_info(
@@ -249,23 +251,18 @@ class TestSpotifyAndLyricsHelpers:
             "https://artist.bandcamp.com/track/x")
         assert plain.thumbnail is None
 
-    def test_audio_presets_and_measured_loudnorm(self):
+    def test_audio_presets(self):
         assert mp.normalize_audio_preset("Boost") == "bass"
         assert mp.normalize_audio_preset("hifi") == "studio"
         assert mp.normalize_audio_preset("bogus") is None
         assert "LRA=18" in mp.audio_filter_chain("studio")
+        assert "dynaudnorm" in mp.audio_filter_chain("night")
         bass_argv = mp.build_ffmpeg_argv("ffmpeg", "https://media.example.com/x.opus",
                                          preset="bass")
         assert "bass=g=10" in bass_argv[bass_argv.index("-af") + 1]
         assert "-reconnect" in bass_argv  # remote input keeps reconnect flags
-        local_argv = mp.build_ffmpeg_argv("ffmpeg", "C:/cache/x.m4a")
-        assert "-reconnect" not in local_argv  # local cache files reject them
-        measured = {"input_i": "-20.0", "input_tp": "-1.0", "input_lra": "8.0",
-                    "input_thresh": "-30.0", "target_offset": "4.0"}
-        chain = mp.audio_filter_chain("off", measured)
-        assert "measured_I=-20.0" in chain and "linear=true" in chain
-        night = mp.audio_filter_chain("night", measured)
-        assert "dynaudnorm" in night  # measured path only upgrades the plain preset
+        local_argv = mp.build_ffmpeg_argv("ffmpeg", "C:/music/x.m4a")
+        assert "-reconnect" not in local_argv  # non-remote inputs skip them
 
 
 class TestSearchTracks:
@@ -907,7 +904,7 @@ class TestMusicPlayer:
         assert player.recommend_urls(5) == ["u1"]
 
     @pytest.mark.asyncio
-    async def test_download_cache_replays_from_disk(self, mixer_mod, monkeypatch, tmp_path):
+    async def test_stream_cache_reuse_skips_reextraction(self, mixer_mod, monkeypatch):
         _FakeProc.instances.clear()
         monkeypatch.setattr(
             mp, "extract_single_track",
@@ -920,32 +917,23 @@ class TestMusicPlayer:
 
         monkeypatch.setattr(mp, "resolve_stream_url", counting_resolve)
         monkeypatch.setattr(mp.subprocess, "Popen", _FakeProc)
-        cache_dir = tmp_path / "cache"
-        cache_dir.mkdir()
-
-        def fake_download(url, cache):
-            path = cache / f"{mp.cache_key_for_url(url)}.m4a"
-            path.write_bytes(b"fake-audio")
-            return path
-
-        monkeypatch.setattr(mp, "download_to_cache", fake_download)
         adapter = _FakeAdapter(mixer_mod)
-        player = mp.MusicPlayer(adapter, 111, cache_dir=cache_dir)
+        # Stream-only playback: no download cache exists any more.
+        assert not hasattr(mp, "download_to_cache")
+        player = mp.MusicPlayer(adapter, 111)
         url = "https://www.youtube.com/watch?v=aaa"
         await player.enqueue(url)
         await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
                                what="first play started")
-        await async_wait_until(lambda: mp.find_cached_track(cache_dir, url) is not None,
-                               what="cache warmed in background")
         await player.stop()
         resolve_calls.clear()
         _FakeProc.instances.clear()
         await player.enqueue(url)
         await async_wait_until(lambda: len(_FakeProc.instances) >= 1,
-                               what="cached replay producer started")
+                               what="stream-cache replay producer started")
         argv = _FakeProc.instances[-1].argv
-        assert any(str(cache_dir) in str(part) for part in argv)
-        assert resolve_calls == []
+        assert "fake-stream" in [str(part) for part in argv]
+        assert resolve_calls == []  # in-memory stream URL reused, no re-extraction
         await player.stop()
 
 
@@ -1289,9 +1277,10 @@ class TestMusicCommand:
         assert adapter.music_preset.call_args.args == (111, "bass")
         assert "off" in await cmd("/music preset")
 
-        # No timed version: plain-lyrics fallback still dumps the text.
-        assert "la la la" in await cmd("/music lyrics")
-        adapter.music_lyrics.assert_awaited()
+        # No timed version: no plain-text dump, sync is not enabled.
+        assert "no timed" in (await cmd("/music lyrics")).lower()
+        adapter.music_lyrics.assert_not_awaited()
+        adapter.music_set_lyrics_sync.assert_not_called()
 
         # Timed version available: sync on + short reply, no dump.
         adapter.music_timed_lyrics_available = AsyncMock(

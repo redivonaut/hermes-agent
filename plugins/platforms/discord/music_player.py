@@ -7,26 +7,22 @@ music child: link validation, yt-dlp stream resolution (in a worker thread),
 the ffmpeg producer decoding to 48 kHz stereo PCM, and the queue/supervisor
 that advances tracks. The adapter is duck-typed (``_voice_mixers`` dict plus
 the voice-timeout hooks) so this module stays importable without a live
-gateway. YouTube, SoundCloud, Bandcamp, Spotify (track/episode mapped to the
-top YouTube match; album/playlist entries likewise), and direct media-file
-links are accepted, plus search queries (resolved to YouTube matches) — no
-local files from chat. When constructed with ``state_path``, the queue,
-volume, loop mode, autoplay/preset settings, and listening stats persist to
-that JSON file so they survive gateway restarts. An optional ``cache_dir``
-enables the download cache: played tracks are fetched in the background and
-replayed from disk (with measured, linear loudnorm applied), and the next
-track's stream is prefetched during the current one to close the gap between
-tracks.
+gateway. YouTube, SoundCloud, Bandcamp, Spotify track/episode links (mapped
+to the top YouTube match), and direct media-file links are accepted, plus
+search queries (resolved to YouTube matches) — no local files from chat.
+When constructed with ``state_path``, the queue, volume, loop mode,
+autoplay/preset settings, and listening stats persist to that JSON file so
+they survive gateway restarts. Playback is stream-only: nothing is
+downloaded to disk, and the next track's stream URL is resolved (in memory)
+during the current track to close the gap between tracks.
 """
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import random
 import re
-import shutil
 import subprocess
 import time
 import urllib.request
@@ -85,9 +81,6 @@ _PRESET_ALIASES = {
 AUTOPLAY_BATCH = 5
 AUTOPLAY_MAX_FAILURES = 2
 _PROGRESS_TICK_SECONDS = 20.0
-CACHE_MAX_BYTES = 300 * 1024 * 1024
-CACHE_MAX_FILES = 150
-CACHE_MAX_TRACK_SECONDS = 3600
 _STREAM_CACHE_MAX = 8
 
 
@@ -228,57 +221,6 @@ def _spotify_track_query(url: str) -> str:
     return f"{author} {title}".strip()
 
 
-def _parse_spotify_embed_tracks(html: str) -> list[tuple[str, str]]:
-    """(artist, title) pairs from a Spotify embed page's ``__NEXT_DATA__``.
-
-    The embed JSON carries a ``trackList`` whose entries expose ``title``
-    and ``subtitle`` (the artist). Tolerant walker: any nested trackList
-    counts, duplicates dropped in first-seen order.
-    """
-    match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL)
-    if not match:
-        return []
-    try:
-        data = json.loads(match.group(1))
-    except ValueError:
-        return []
-    pairs: list[tuple[str, str]] = []
-
-    def _walk(node: Any) -> None:
-        if isinstance(node, dict):
-            tracklist = node.get("trackList")
-            if isinstance(tracklist, list):
-                for item in tracklist:
-                    if not isinstance(item, dict):
-                        continue
-                    title = str(item.get("title") or item.get("name") or "").strip()
-                    artist = str(item.get("subtitle") or "").strip()
-                    if not artist and isinstance(item.get("artists"), list):
-                        first = item["artists"][0] if item["artists"] else {}
-                        if isinstance(first, dict):
-                            artist = str(first.get("name") or "").strip()
-                    pair = (artist, title)
-                    if title and pair not in pairs:
-                        pairs.append(pair)
-            for value in node.values():
-                _walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                _walk(value)
-
-    _walk(data)
-    return pairs
-
-
-def _spotify_embed_tracks(url: str) -> list[tuple[str, str]]:
-    parts = [p for p in urlparse(url).path.split("/") if p]
-    if len(parts) < 2:
-        return []
-    kind, item_id = parts[-2], parts[-1]
-    html = _fetch_text(f"https://open.spotify.com/embed/{kind}/{item_id}")
-    return _parse_spotify_embed_tracks(html)
-
-
 def _clean_search_title(title: str) -> str:
     """Strip release-video noise ('(Official Music Video)' etc.) for searches."""
     cleaned = re.sub(
@@ -318,29 +260,11 @@ def extract_single_track(url: str) -> Track:
 
 def extract_playlist_tracks(url: str, *, limit: int = MAX_PLAYLIST_TRACKS) -> list[Track]:
     """Expand a playlist/set/album link to its first ``limit`` tracks (flat
-    extraction). Spotify album/playlist links map each embed-listed track to
-    its top YouTube match."""
+    extraction). Spotify album/playlist links are unsupported: expanding
+    them would require scraping Spotify embed pages. Single Spotify
+    track/episode links map via oEmbed in extract_single_track."""
     if _is_spotify_url(url):
-        try:
-            pairs = _spotify_embed_tracks(url)
-        except Exception as e:
-            raise MusicPlaybackError("extract_failed") from e
-        tracks: list[Track] = []
-        failures = 0
-        for artist, title in pairs[:limit]:
-            try:
-                matches = search_tracks(f"{artist} {title}".strip(), limit=1)
-            except MusicPlaybackError:
-                matches = []
-            if matches:
-                tracks.append(matches[0])
-            else:
-                failures += 1
-                if failures >= 3 and not tracks:
-                    break
-        if not tracks:
-            raise MusicPlaybackError("extract_failed")
-        return tracks
+        raise MusicPlaybackError("unsupported_url")
     ytdlp = _import_ytdlp()
     try:
         with ytdlp.YoutubeDL(_yt_opts(noplaylist=False, extract_flat=True)) as ydl:
@@ -463,12 +387,6 @@ def _first_vtt_text(track: Track) -> Optional[str]:
     return None
 
 
-def _fetch_youtube_subtitles(track: Track) -> Optional[str]:
-    """First English subtitle/caption track for ``track`` as plain text."""
-    vtt = _first_vtt_text(track)
-    return _parse_vtt_text(vtt) if vtt else None
-
-
 def _fetch_youtube_subtitle_lines(track: Track) -> list[tuple[float, str]]:
     """Timed caption lines for ``track`` (panel synced-lyrics fallback)."""
     vtt = _first_vtt_text(track)
@@ -493,31 +411,6 @@ def _fetch_lrclib_payload(track: Track) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def _fetch_lrclib_lyrics(track: Track) -> Optional[str]:
-    """LRCLIB plain/synced lyrics for the track's artist/title, if listed."""
-    data = _fetch_lrclib_payload(track)
-    if not isinstance(data, dict):
-        return None
-    plain = str(data.get("plainLyrics") or "").strip()
-    if plain:
-        return plain
-    synced = str(data.get("syncedLyrics") or "").strip()
-    return _strip_synced_timestamps(synced) or None
-
-
-def fetch_lyrics(track: Track) -> Optional[str]:
-    """Lyrics for ``track``: subtitles/captions first, then LRCLIB. Worker-thread."""
-    for fetcher in (_fetch_youtube_subtitles, _fetch_lrclib_lyrics):
-        try:
-            text = fetcher(track)
-        except Exception:  # health: allow BLE001 -- one bad source must not block the fallback
-            logger.debug("music lyrics source failed", exc_info=True)
-            text = None
-        if text and text.strip():
-            return text.strip()
-    return None
-
-
 def fetch_timed_lyrics(track: Track) -> list[tuple[float, str]]:
     """Timed lyric lines for ``track``: LRCLIB synced lyrics first
     (purpose-built karaoke lines), then timed captions. Worker-thread."""
@@ -535,127 +428,6 @@ def fetch_timed_lyrics(track: Track) -> list[tuple[float, str]]:
     except Exception:  # health: allow BLE001 -- timed lyrics are best-effort; absence just means no sync window
         logger.debug("music timed caption lookup failed", exc_info=True)
         return []
-
-
-def cache_key_for_url(url: str) -> str:
-    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:40]
-
-
-def _cache_audio_files(cache_dir: Path) -> list[Path]:
-    out: list[Path] = []
-    for path in cache_dir.iterdir():
-        stem = path.name.rsplit(".", 1)[0]
-        if (path.is_file() and len(stem) == 40 and not path.name.endswith(".loudnorm.json")
-                and all(c in "0123456789abcdef" for c in stem)):
-            out.append(path)
-    return out
-
-
-def find_cached_track(cache_dir: Any, url: str) -> Optional[Path]:
-    """Cached audio file for ``url`` under ``cache_dir``, when present."""
-    if not cache_dir:
-        return None
-    directory = Path(cache_dir)
-    if not directory.is_dir():
-        return None
-    key = cache_key_for_url(url)
-    matches = [p for p in _cache_audio_files(directory) if p.name.startswith(key + ".")]
-    if not matches:
-        return None
-    return max(matches, key=lambda p: p.stat().st_mtime)
-
-
-def _measured_sidecar(audio_path: Path) -> Path:
-    return Path(str(audio_path) + ".loudnorm.json")
-
-
-def load_measured_loudnorm(audio_path: Path) -> Optional[dict[str, Any]]:
-    try:
-        data = json.loads(_measured_sidecar(audio_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def measure_loudnorm(audio_path: Path) -> Optional[dict[str, Any]]:
-    """One ffmpeg loudnorm analysis pass over a cached file (worker thread)."""
-    ffmpeg = _ffmpeg_executable()
-    proc = subprocess.run(
-        [ffmpeg, "-i", str(audio_path), "-vn", "-af",
-         LOUDNORM_FILTER + ":print_format=json", "-f", "null", "-"],
-        capture_output=True, text=True, timeout=180, check=False)
-    match = re.search(r"\{.*?\"input_i\".*?\}", proc.stderr or "", re.DOTALL)
-    if not match:
-        return None
-    try:
-        data = json.loads(match.group(0))
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _prune_cache(cache_dir: Path) -> None:
-    """Evict oldest cached files (and their loudnorm sidecars) past the caps."""
-    try:
-        files = sorted(_cache_audio_files(cache_dir),
-                       key=lambda p: p.stat().st_mtime, reverse=True)
-    except OSError:
-        return
-    total = 0
-    for index, path in enumerate(files):
-        try:
-            total += path.stat().st_size
-        except OSError:
-            continue
-        if index < CACHE_MAX_FILES and total <= CACHE_MAX_BYTES:
-            continue
-        with contextlib.suppress(OSError):
-            path.unlink()
-        with contextlib.suppress(OSError):
-            _measured_sidecar(path).unlink()
-
-
-def download_to_cache(url: str, cache_dir: Any) -> Optional[Path]:
-    """Download ``url``'s best audio into the cache (worker thread), measure
-    its loudness for linear replay, prune old entries. None on any failure."""
-    if not cache_dir:
-        return None
-    directory = Path(cache_dir)
-    existing = find_cached_track(directory, url)
-    if existing is not None:
-        return existing
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        key = cache_key_for_url(url)
-        incoming = directory / f"incoming-{key}"
-        if incoming.exists():
-            shutil.rmtree(incoming, ignore_errors=True)
-        incoming.mkdir(parents=True, exist_ok=True)
-        ytdlp = _import_ytdlp()
-        opts = _yt_opts(outtmpl=str(incoming / "audio.%(ext)s"))
-        with ytdlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if isinstance(info, dict) and isinstance(info.get("entries"), list) and info["entries"]:
-                info = info["entries"][0]
-            prepared = Path(ydl.prepare_filename(info)) if isinstance(info, dict) else None
-        if prepared is None or not prepared.is_file():
-            shutil.rmtree(incoming, ignore_errors=True)
-            return None
-        final = directory / f"{key}{prepared.suffix}"
-        shutil.move(str(prepared), str(final))
-        shutil.rmtree(incoming, ignore_errors=True)
-    except Exception:  # health: allow BLE001 -- cache download is background polish; streaming already covers this play
-        logger.debug("music cache download failed", exc_info=True)
-        return None
-    try:
-        measured = measure_loudnorm(final)
-        if measured:
-            _measured_sidecar(final).write_text(
-                json.dumps(measured), encoding="utf-8")
-    except Exception:  # health: allow BLE001 -- measured loudnorm is an enhancement; plain loudnorm still applies
-        logger.debug("music cache loudnorm measure failed", exc_info=True)
-    _prune_cache(directory)
-    return final
 
 
 def resolve_stream_url(url: str) -> str:
@@ -692,38 +464,26 @@ def normalize_audio_preset(name: Any) -> Optional[str]:
     return _PRESET_ALIASES.get(token)
 
 
-def audio_filter_chain(preset: str = "off", measured: Optional[dict[str, Any]] = None) -> str:
-    """ffmpeg ``-af`` chain for a preset. A measured loudnorm analysis (from
-    the download cache) upgrades the plain preset to linear, gain-only
-    normalization — no dynamic pumping — for the default preset."""
+def audio_filter_chain(preset: str = "off") -> str:
+    """ffmpeg ``-af`` chain for a preset."""
     canonical = normalize_audio_preset(preset) or "off"
-    if canonical == "off" and measured:
-        needed = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
-        if all(measured.get(k) not in (None, "") for k in needed):
-            return ("loudnorm=I=-16:TP=-1.5:LRA=11"
-                    f":measured_I={measured['input_i']}"
-                    f":measured_TP={measured['input_tp']}"
-                    f":measured_LRA={measured['input_lra']}"
-                    f":measured_thresh={measured['input_thresh']}"
-                    f":offset={measured['target_offset']}:linear=true")
     return AUDIO_PRESETS[canonical]
 
 
 def build_ffmpeg_argv(ffmpeg: str, stream_url: str, *,
-                      start_offset: float = 0.0, preset: str = "off",
-                      measured: Optional[dict[str, Any]] = None) -> list[str]:
+                      start_offset: float = 0.0, preset: str = "off") -> list[str]:
     """Producer argv: decode ``stream_url`` to 48 kHz stereo PCM on stdout,
     loudness-normalized so quiet and mastered-loud uploads sit at one level.
     ``start_offset`` (seconds) fast-seeks before input — the seek mechanism:
     the supervisor restarts the producer at the target position. Reconnect
-    flags apply only to remote inputs (cached local files reject them)."""
+    flags apply only to remote inputs."""
     argv = [ffmpeg, "-loglevel", "error"]
     if stream_url.startswith(("http://", "https://")):
         argv += ["-reconnect", "1", "-reconnect_streamed", "1",
                  "-reconnect_delay_max", "5"]
     if start_offset and float(start_offset) > 0:
         argv += ["-ss", f"{float(start_offset):.3f}"]
-    argv += ["-i", stream_url, "-vn", "-af", audio_filter_chain(preset, measured),
+    argv += ["-i", stream_url, "-vn", "-af", audio_filter_chain(preset),
              "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"]
     return argv
 
@@ -732,7 +492,7 @@ class MusicPlayer:
     """Queue + supervisor for one guild; feeds the guild mixer's music child."""
 
     def __init__(self, adapter: Any, guild_id: int, *, volume: float = 0.9,
-                 state_path: Optional[Any] = None, cache_dir: Optional[Any] = None):
+                 state_path: Optional[Any] = None):
         self._adapter = adapter
         self.guild_id = int(guild_id)
         self._queue: deque[Track] = deque()
@@ -761,7 +521,7 @@ class MusicPlayer:
         self._sleep_deadline: Optional[float] = None
         self._sleep_after_track = False
         # Autoplay/radio + audio preset (persisted), listening stats
-        # (persisted), background prefetch/download-cache bookkeeping.
+        # (persisted), background stream-prefetch bookkeeping.
         self.autoplay_enabled = False
         self.block_duplicates = False
         self.audio_preset = "off"
@@ -770,11 +530,9 @@ class MusicPlayer:
         self._stats_by_requester: dict[str, int] = {}
         self._stats_recent: list[dict[str, Any]] = []
         self._recent_urls: deque[str] = deque(maxlen=100)
-        self._cache_dir = Path(cache_dir) if cache_dir else None
         self._stream_cache: dict[str, str] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self._prefetch_urls: set[str] = set()
-        self._cache_inflight: set[str] = set()
         self._autoplay_pending: list[Track] = []
         self._autoplay_task: Optional[asyncio.Task] = None
         self._autoplay_failures = 0
@@ -921,9 +679,8 @@ class MusicPlayer:
         if self._queue:
             next_url = self._queue[0].url
             if next_url not in self._stream_cache and next_url not in self._prefetch_urls:
-                if find_cached_track(self._cache_dir, next_url) is None:
-                    self._prefetch_urls.add(next_url)
-                    self._spawn_background(self._prefetch_stream(next_url))
+                self._prefetch_urls.add(next_url)
+                self._spawn_background(self._prefetch_stream(next_url))
         elif (self.autoplay_enabled and not self._autoplay_pending
               and (self._autoplay_task is None or self._autoplay_task.done())):
             seed = self.current
@@ -986,27 +743,6 @@ class MusicPlayer:
         self._autoplay_task = None
         self._autoplay_pending = []
         self._prefetch_urls.clear()
-        self._cache_inflight.clear()
-
-    def _schedule_cache_download(self, track: Track) -> None:
-        if self._cache_dir is None:
-            return
-        if track.duration is not None and track.duration > CACHE_MAX_TRACK_SECONDS:
-            return
-        if track.url in self._cache_inflight:
-            return
-        if find_cached_track(self._cache_dir, track.url) is not None:
-            return
-        self._cache_inflight.add(track.url)
-        self._spawn_background(self._download_for_cache(track))
-
-    async def _download_for_cache(self, track: Track) -> None:
-        try:
-            await asyncio.to_thread(download_to_cache, track.url, self._cache_dir)
-        except Exception:  # health: allow BLE001 -- cache warming is best-effort polish
-            logger.debug("music cache warm failed (guild=%s)", self.guild_id)
-        finally:
-            self._cache_inflight.discard(track.url)
 
     def _record_play(self, track: Track) -> None:
         """Listening stats for a track start (total/top/recent/requesters)."""
@@ -1803,26 +1539,21 @@ class MusicPlayer:
             if not cancelled:
                 self._notify_state_change("queue_changed", None)
 
-    async def _resolve_segment_stream(
-            self, track: Track, cached_file: Optional[Any]
-    ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
-        """Stream URL (+ measured loudnorm for cached files) for one producer
-        segment: local cache file first, then the in-memory stream cache
-        (seek/preset restarts skip yt-dlp re-extraction), then extraction.
-        None after recording the skip when extraction fails."""
-        if cached_file is not None:
-            return str(cached_file), load_measured_loudnorm(cached_file)
+    async def _resolve_segment_stream(self, track: Track) -> Optional[str]:
+        """Stream URL for one producer segment: the in-memory stream cache
+        first (seek/preset restarts skip yt-dlp re-extraction), then
+        extraction. None after recording the skip when extraction fails."""
         if track.url in self._stream_cache:
-            return self._stream_cache[track.url], None
+            return self._stream_cache[track.url]
         try:
             stream_url = await asyncio.to_thread(resolve_stream_url, track.url)
         except MusicPlaybackError as e:
             self._record_skipped(track, e.code)
-            return None, None
+            return None
         self._stream_cache[track.url] = stream_url
         while len(self._stream_cache) > _STREAM_CACHE_MAX:
             self._stream_cache.pop(next(iter(self._stream_cache)))
-        return stream_url, None
+        return stream_url
 
     async def _play_current(self) -> str:
         """Play ``self.current``; return "ended", "skipped", "back", "sleep",
@@ -1834,8 +1565,7 @@ class MusicPlayer:
         offset = self._position_base or 0.0
         first_segment = True
         while True:
-            cached_file = find_cached_track(self._cache_dir, track.url)
-            stream_url, measured = await self._resolve_segment_stream(track, cached_file)
+            stream_url = await self._resolve_segment_stream(track)
             if stream_url is None:
                 return "error"
             mixer = self._mixer()
@@ -1847,7 +1577,7 @@ class MusicPlayer:
                 proc = await asyncio.to_thread(
                     subprocess.Popen,
                     build_ffmpeg_argv(ffmpeg, stream_url, start_offset=offset,
-                                      preset=self.audio_preset, measured=measured),
+                                      preset=self.audio_preset),
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 )
             except (OSError, MusicPlaybackError) as e:
@@ -1869,8 +1599,6 @@ class MusicPlayer:
                 if self.lyrics_sync_enabled:
                     self._schedule_timed_lyrics(track)
                 self._notify_state_change("track_started", track)
-                if cached_file is None:
-                    self._schedule_cache_download(track)
                 first_segment = False
             last_reset = time.monotonic()
             outcome = "ended"

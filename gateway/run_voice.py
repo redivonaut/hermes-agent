@@ -850,7 +850,9 @@ class GatewayVoiceMixin:
         return t("gateway.music.preset_set", preset=result.get("audio_preset") or token)
 
     async def _music_lyrics_action(self, event, adapter, guild_id, arg) -> str:
-        if not hasattr(adapter, "music_lyrics"):
+        # Synced panel lyrics only: there is deliberately no plain-text
+        # full-lyrics dump (short timed excerpt in the panel instead).
+        if not hasattr(adapter, "music_timed_lyrics_available"):
             return t("gateway.music.unsupported")
         token = (arg or "").strip().split()[0].lower() if (arg or "").strip() else ""
         if token in {"off", "cancel", "none"} and hasattr(adapter, "music_set_lyrics_sync"):
@@ -858,25 +860,17 @@ class GatewayVoiceMixin:
             if not result.get("ok"):
                 return self._music_error_reply(result.get("error_code"))
             return t("gateway.music.lyrics_sync_off")
-        if hasattr(adapter, "music_set_lyrics_sync") and hasattr(
-                adapter, "music_timed_lyrics_available"):
-            # Check timed availability FIRST: only turn the synced window on
-            # when a timed version exists, so the plain-text fallback path
-            # doesn't leave sync enabled showing "unavailable" forever.
-            timed = await self._music_call(adapter.music_timed_lyrics_available, guild_id)
-            if timed.get("ok") and timed.get("available"):
-                result = await self._music_call(adapter.music_set_lyrics_sync, guild_id, True)
-                if not result.get("ok"):
-                    return self._music_error_reply(result.get("error_code"))
-                return t("gateway.music.lyrics_sync_on_panel")
-        result = await self._music_call(adapter.music_lyrics, guild_id)
+        timed = await self._music_call(adapter.music_timed_lyrics_available, guild_id)
+        if not timed.get("ok"):
+            return self._music_error_reply(timed.get("error_code"))
+        if not timed.get("available"):
+            return t("gateway.music.error_no_timed_lyrics")
+        if not hasattr(adapter, "music_set_lyrics_sync"):
+            return t("gateway.music.unsupported")
+        result = await self._music_call(adapter.music_set_lyrics_sync, guild_id, True)
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
-        lyrics = str(result.get("lyrics") or "").strip()
-        header = t("gateway.music.lyrics_header", title=self._music_safe_title(result.get("title")))
-        if len(lyrics) > 1800:
-            lyrics = lyrics[:1800].rsplit("\n", 1)[0] + "\n" + t("gateway.music.lyrics_truncated")
-        return f"{header}\n{lyrics}"
+        return t("gateway.music.lyrics_sync_on_panel")
 
     async def _music_duplicates_action(self, event, adapter, guild_id, arg) -> str:
         if not hasattr(adapter, "music_set_block_duplicates"):

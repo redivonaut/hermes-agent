@@ -3430,7 +3430,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             "music_duck_gain": 0.15, # music loudness while Hermes speech/TTS plays over it
             "music_announce_enabled": True,  # speak "Now playing ..." on each track change
             "music_display_enabled": True,   # presence + voice-channel status follow the current track
-            "music_cache_enabled": False,    # download cache for instant replays (opt-in; off by default)
         }
         try:
             from hermes_cli.config import read_raw_config
@@ -3794,14 +3793,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if player is None:
             cfg = getattr(self, "_voice_fx_cfg", {}) or {}
             state_path = self._music_state_path(guild_id)
-            # Download cache is opt-in (off by default): no on-disk audio
-            # copies unless the operator sets music_cache_enabled: true.
-            cache_dir = (state_path.parent / "cache"
-                         if state_path is not None
-                         and cfg.get("music_cache_enabled", False) else None)
+            # Stream-only playback: no download cache, no on-disk audio
+            # copies (see music_player.py).
             player = _music_player_module().MusicPlayer(
                 self, guild_id, volume=float(cfg.get("music_gain", 0.9)),
-                state_path=state_path, cache_dir=cache_dir)
+                state_path=state_path)
             players[guild_id] = player
         return player
 
@@ -3994,21 +3990,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return self._music_player_for(guild_id).set_audio_preset(preset)
         except _music_player_module().MusicPlaybackError as e:
             return self._music_error(e)
-
-    async def music_lyrics(self, guild_id: int) -> dict[str, Any]:
-        """Lyrics for the current track (captions first, then LRCLIB)."""
-        player = self._music_player_for(guild_id)
-        track = player.current
-        if track is None:
-            return {"ok": False, "error_code": "nothing_playing"}
-        module = _music_player_module()
-        try:
-            text = await asyncio.to_thread(module.fetch_lyrics, track)
-        except Exception as e:  # health: allow BLE001 -- lyrics lookup is best-effort
-            return self._music_error(e)
-        if not text:
-            return {"ok": False, "error_code": "no_results"}
-        return {"ok": True, "title": track.title, "lyrics": text}
 
     def music_set_lyrics_sync(self, guild_id: int, enabled: bool) -> dict[str, Any]:
         try:
