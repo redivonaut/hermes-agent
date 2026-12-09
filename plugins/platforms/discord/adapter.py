@@ -3705,6 +3705,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 task.cancel()
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
+            # The music panel lives with the voice session: leaving voice
+            # removes it. Gateway teardown (disconnect) keeps it so panels
+            # survive restarts.
+            if not getattr(self, "_disconnecting", False):
+                try:
+                    await self.delete_music_panel(guild_id)
+                except Exception:  # health: allow BLE001 -- panel cleanup is cosmetic
+                    logger.debug("[Discord] music panel leave-cleanup failed", exc_info=True)
 
     async def play_in_voice_channel(self, guild_id: int, audio_path: str) -> bool:
         """Play audio in the VC: via the mixer (layered over the ambient bed, ducking it)
@@ -4313,11 +4321,21 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._music_state_changed(guild_id, event, track, error_code))
 
     async def _music_state_changed(self, guild_id: int, event: str, track, error_code) -> None:
+        # Re-attach a persisted panel after a restart (fetch by id) so
+        # refreshes keep finding it; a manually deleted panel clears here.
+        try:
+            await self._resolve_music_panel_message(guild_id)
+        except Exception:  # health: allow BLE001 -- panel location is cosmetic
+            logger.debug("[Discord] music panel resolve failed", exc_info=True)
         view = getattr(self, "_music_panel_view_obj", None)
         refresh = getattr(view, "refresh_guild", None) if view is not None else None
         if callable(refresh):
+            # New tracks bump the panel to the channel bottom (delete+repost),
+            # but only while the bot is in a voice channel; lyric/progress
+            # ticks and idle refreshes just edit in place.
+            repost = event == "track_started" and self._music_bot_in_vc(guild_id)
             try:
-                await refresh(guild_id)
+                await refresh(guild_id, repost=repost)
             except Exception:  # health: allow BLE001 -- panel refresh is cosmetic
                 logger.debug("[Discord] music panel auto-refresh failed", exc_info=True)
         try:
@@ -4347,6 +4365,129 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             await channel.send(t("gateway.music.skipped_notice", title=title))
         except Exception:  # health: allow BLE001 -- skipped-track notice is best-effort
             logger.debug("[Discord] music skipped-track notice failed", exc_info=True)
+
+    # --- Panel location persistence (one canonical panel per guild) ------
+
+    def _music_panels_path(self):
+        state_path = self._music_state_path(0)
+        return state_path.parent / "panels.json" if state_path is not None else None
+
+    def _music_panels_store(self) -> dict:
+        store = getattr(self, "_music_panels", None)
+        if store is not None:
+            return store
+        store = {}
+        path = self._music_panels_path()
+        if path is not None and path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for gid, entry in data.items():
+                        if isinstance(entry, dict):
+                            try:
+                                store[str(int(gid))] = {
+                                    "channel_id": int(entry["channel_id"]),
+                                    "message_id": int(entry["message_id"])}
+                            except (KeyError, TypeError, ValueError):
+                                continue
+            except Exception:  # health: allow BLE001 -- panel locations are best-effort
+                logger.debug("[Discord] music panels load failed", exc_info=True)
+        self._music_panels = store
+        return store
+
+    def _persist_music_panels(self) -> None:
+        path = self._music_panels_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self._music_panels_store(), sort_keys=True),
+                            encoding="utf-8")
+        except Exception:  # health: allow BLE001 -- panel persistence is cosmetic
+            logger.debug("[Discord] music panels persist failed", exc_info=True)
+
+    def _remember_music_panel_message(self, guild_id: int, channel_id: int,
+                                      message_id: int) -> None:
+        """Record the canonical panel location (called by the panel view)."""
+        self._music_panels_store()[str(int(guild_id))] = {
+            "channel_id": int(channel_id), "message_id": int(message_id)}
+        self._persist_music_panels()
+
+    def _forget_music_panel(self, guild_id: int) -> None:
+        self._music_panels_store().pop(str(int(guild_id)), None)
+        self._persist_music_panels()
+        view = getattr(self, "_music_panel_view_obj", None)
+        forget = getattr(view, "forget_message", None) if view is not None else None
+        if callable(forget):
+            forget(int(guild_id))
+
+    def _music_bot_in_vc(self, guild_id: int) -> bool:
+        try:
+            return bool(self.is_in_voice_channel(guild_id))
+        except Exception:  # health: allow BLE001 -- cosmetic bump gate
+            logger.debug("[Discord] music voice-state check failed", exc_info=True)
+            return False
+
+    async def _resolve_music_panel_message(self, guild_id: int):
+        """The guild's canonical panel message: the view's remembered one, or
+        the persisted location re-fetched after a restart. None when there is
+        no panel (a manually deleted one is forgotten here)."""
+        view = getattr(self, "_music_panel_view_obj", None)
+        remembered = getattr(view, "panel_message", None) if view is not None else None
+        if callable(remembered):
+            message = remembered(int(guild_id))
+            if message is not None:
+                return message
+        entry = self._music_panels_store().get(str(int(guild_id)))
+        if entry is None or not getattr(self, "_client", None):
+            return None
+        channel = self._client.get_channel(entry["channel_id"])
+        if channel is None:
+            try:
+                channel = await self._client.fetch_channel(entry["channel_id"])
+            except Exception:  # health: allow BLE001 -- transient fetch failure keeps the entry
+                logger.debug("[Discord] music panel channel fetch failed", exc_info=True)
+                return None
+        fetch_message = getattr(channel, "fetch_message", None)
+        if not callable(fetch_message):
+            return None
+        try:
+            message = await fetch_message(entry["message_id"])
+        except discord.NotFound:
+            self._forget_music_panel(int(guild_id))
+            return None
+        except Exception:  # health: allow BLE001 -- transient fetch failure keeps the entry
+            logger.debug("[Discord] music panel fetch failed", exc_info=True)
+            return None
+        self._music_panel_view().remember_message(int(guild_id), message)
+        return message
+
+    async def delete_music_panel(self, guild_id: int) -> bool:
+        """Delete the guild's canonical panel message and forget it.
+        True when the panel is gone (deleted or already deleted)."""
+        view = getattr(self, "_music_panel_view_obj", None)
+        remembered = getattr(view, "panel_message", None) if view is not None else None
+        known = (callable(remembered) and remembered(int(guild_id)) is not None) \
+            or str(int(guild_id)) in self._music_panels_store()
+        if not known:
+            return False
+        message = await self._resolve_music_panel_message(guild_id)
+        if message is None:
+            # Already deleted in Discord (resolve forgot it) counts as done;
+            # a transient fetch failure keeps the entry for a retry.
+            return str(int(guild_id)) not in self._music_panels_store()
+        delete = getattr(message, "delete", None)
+        if not callable(delete):
+            return False
+        try:
+            await delete()
+        except discord.NotFound:
+            pass
+        except Exception:  # health: allow BLE001 -- caller maps False to a reply
+            logger.debug("[Discord] music panel delete failed", exc_info=True)
+            return False
+        self._forget_music_panel(int(guild_id))
+        return True
 
     def _music_panel_view(self):
         view = getattr(self, "_music_panel_view_obj", None)
@@ -4379,6 +4520,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return False
         self._register_music_panel_view()
         view = self._music_panel_view()
+        # Capture the previous canonical panel so the fresh post replaces it
+        # (one panel per guild, always the most recent post).
+        try:
+            previous = await self._resolve_music_panel_message(guild_id)
+        except Exception:  # health: allow BLE001 -- cleanup is best-effort
+            logger.debug("[Discord] music panel previous lookup failed", exc_info=True)
+            previous = None
         sync = getattr(view, "_sync_dynamic_controls", None)
         if callable(sync):
             sync(guild_id)
@@ -4386,6 +4534,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         message = await channel.send(
             embed=module.build_music_panel_embed(self, guild_id), view=view)
         view.remember_message(guild_id, message)
+        if previous is not None:
+            delete = getattr(previous, "delete", None)
+            if callable(delete):
+                try:
+                    await delete()
+                except Exception:  # health: allow BLE001 -- duplicate panel is cosmetic
+                    logger.debug("[Discord] music panel previous delete failed", exc_info=True)
         return True
 
     async def play_music_for_user(self, guild_id: int, url: str, *, user_id: Any,

@@ -309,6 +309,22 @@ class MusicPanelView(discord.ui.View):
 
     def remember_message(self, guild_id: int, message: discord.Message) -> None:
         self._last_messages[int(guild_id)] = message
+        # Persist the panel's location (adapter-side) so refreshes and the
+        # delete option still find it after a gateway restart.
+        channel_id = getattr(getattr(message, "channel", None), "id", None)
+        message_id = getattr(message, "id", None)
+        persist = getattr(self._adapter, "_remember_music_panel_message", None)
+        if channel_id is not None and message_id is not None and callable(persist):
+            try:
+                persist(int(guild_id), int(channel_id), int(message_id))
+            except Exception:  # health: allow BLE001 -- panel persistence is cosmetic
+                logger.debug("[Discord] music panel persist failed", exc_info=True)
+
+    def panel_message(self, guild_id: int):
+        return self._last_messages.get(int(guild_id))
+
+    def forget_message(self, guild_id: int) -> None:
+        self._last_messages.pop(int(guild_id), None)
 
     def _sync_dynamic_controls(self, guild_id: int) -> None:
         """Reflect playback state on the shared view before an edit: playback
@@ -355,6 +371,38 @@ class MusicPanelView(discord.ui.View):
         except discord.HTTPException:
             logger.debug("[Discord] music panel refresh edit failed", exc_info=True)
 
+    async def _repost_panel_message(self, guild_id: int, message) -> bool:
+        """Send a fresh panel at the channel bottom, then delete the old one.
+
+        Editing never moves a message in Discord, so delete+repost is the
+        only way to keep the panel the most recent message. Send first so a
+        failed send leaves the old panel intact. False (caller edits in
+        place) when the message/channel can't support it."""
+        channel = getattr(message, "channel", None)
+        send = getattr(channel, "send", None)
+        if not callable(send):
+            return False
+        self._sync_dynamic_controls(guild_id)
+        try:
+            new_message = await _maybe_await(send(
+                embed=build_music_panel_embed(self._adapter, guild_id), view=self))
+        except Exception:  # health: allow BLE001 -- repost is cosmetic; edit fallback follows
+            logger.debug("[Discord] music panel repost send failed", exc_info=True)
+            return False
+        self.remember_message(guild_id, new_message)
+        delete = getattr(message, "delete", None)
+        if callable(delete):
+            try:
+                await _maybe_await(delete())
+            except Exception:  # health: allow BLE001 -- duplicate panel is cosmetic; next post cleans up
+                logger.debug("[Discord] music panel old-message delete failed", exc_info=True)
+        return True
+
+    async def _refresh_panel_message(self, guild_id: int, message, *, repost: bool) -> None:
+        if repost and await self._repost_panel_message(guild_id, message):
+            return
+        await self._edit_panel_message(guild_id, message)
+
     async def _refresh(self, interaction: discord.Interaction) -> None:
         guild_id = interaction.guild.id if interaction.guild else None
         message = self._last_messages.get(guild_id) if guild_id is not None else None
@@ -364,15 +412,31 @@ class MusicPanelView(discord.ui.View):
             return
         # A clicked panel becomes the auto-refreshed one (matters for panels
         # posted before a gateway restart, which aren't remembered yet).
+        # Clicking also bumps it back to the channel bottom (delete+repost) —
+        # but only while the bot is in a voice channel (an idle panel posted
+        # ahead of a session just edits in place).
         self.remember_message(guild_id, message)
-        await self._edit_panel_message(guild_id, message)
+        await self._refresh_panel_message(
+            guild_id, message, repost=self._bot_in_voice(guild_id))
 
-    async def refresh_guild(self, guild_id: int) -> None:
-        """Re-render the remembered panel for a guild (track-change updates)."""
+    def _bot_in_voice(self, guild_id: int) -> bool:
+        fn = getattr(self._adapter, "is_in_voice_channel", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(guild_id))
+        except Exception:  # health: allow BLE001 -- cosmetic bump gate; edit fallback is fine
+            logger.debug("[Discord] music panel voice-state check failed", exc_info=True)
+            return False
+
+    async def refresh_guild(self, guild_id: int, *, repost: bool = False) -> None:
+        """Re-render the remembered panel for a guild. ``repost`` (track
+        changes) bumps it to the channel bottom; the default edits in place
+        (lyric-line/progress-tick refreshes must not churn delete+repost)."""
         message = self._last_messages.get(int(guild_id))
         if message is None:
             return
-        await self._edit_panel_message(int(guild_id), message)
+        await self._refresh_panel_message(int(guild_id), message, repost=repost)
 
     async def _run(self, interaction: discord.Interaction, factory, ok_key: str) -> None:
         if not await _gate(self._adapter, interaction):
@@ -749,6 +813,23 @@ class MusicMoreView(discord.ui.View):
         await self._adapter.leave_voice_channel(guild_id)
         await interaction.response.send_message(
             t("platform.discord.music_panel.left"), ephemeral=True)
+        await self._refresh_all(interaction)
+
+    @discord.ui.button(label="Delete panel", custom_id="music_panel:panel_delete",
+                       emoji="🗑️", style=discord.ButtonStyle.danger)
+    async def panel_delete_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _gate(self._adapter, interaction):
+            return
+        guild_id = interaction.guild.id
+        delete = getattr(self._adapter, "delete_music_panel", None)
+        try:
+            deleted = await _maybe_await(delete(guild_id)) if callable(delete) else False
+        except Exception:  # health: allow BLE001 -- panel delete must answer the clicker, never raise
+            logger.debug("[Discord] music panel delete action failed", exc_info=True)
+            deleted = False
+        key = ("gateway.music.panel_deleted" if deleted
+               else "gateway.music.error_no_panel")
+        await interaction.response.send_message(t(key), ephemeral=True)
         await self._refresh_all(interaction)
 
 

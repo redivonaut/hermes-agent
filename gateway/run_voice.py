@@ -664,6 +664,14 @@ class GatewayVoiceMixin:
         return self._format_music_status(snapshot, queue_only=queue_only)
 
     async def _music_panel_action(self, event, adapter, guild_id, arg) -> str:
+        token = (arg or "").strip().lower().split()[0] if (arg or "").strip() else ""
+        if token in {"off", "delete", "remove", "close"}:
+            delete = getattr(adapter, "delete_music_panel", None)
+            if not callable(delete):
+                return t("gateway.music.error_panel_failed")
+            if await self._music_call(delete, guild_id):
+                return t("gateway.music.panel_deleted")
+            return t("gateway.music.error_no_panel")
         sent = await self._music_call(
             adapter.send_music_panel, guild_id, int(event.source.chat_id))
         if not sent:

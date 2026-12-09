@@ -1296,6 +1296,27 @@ class TestMusicCommand:
         adapter.send_music_panel.assert_awaited_once_with(111, 123)
 
     @pytest.mark.asyncio
+    async def test_panel_off_deletes_panel(self, runner):
+        adapter = _make_music_adapter()
+        adapter.delete_music_panel = AsyncMock(return_value=True)
+        adapter.send_music_panel = AsyncMock(return_value=True)
+        event = _make_music_event("/music panel off")
+        self._wire(runner, event, adapter)
+        result = await runner._handle_music_command(event)
+        assert "deleted" in result.lower()
+        adapter.delete_music_panel.assert_awaited_once_with(111)
+        adapter.send_music_panel.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_panel_off_without_panel(self, runner):
+        adapter = _make_music_adapter()
+        adapter.delete_music_panel = AsyncMock(return_value=False)
+        event = _make_music_event("/music panel off")
+        self._wire(runner, event, adapter)
+        result = await runner._handle_music_command(event)
+        assert "no music panel" in result.lower()
+
+    @pytest.mark.asyncio
     async def test_numpy_missing_error_mapping(self, runner):
         adapter = _make_music_adapter()
         adapter.play_music_youtube = AsyncMock(
@@ -1691,12 +1712,12 @@ class TestMusicPanel:
         adapter = _make_panel_adapter()
         more = panel_mod.MusicMoreView(adapter)
         components = more.to_components()
-        assert [len(row["components"]) for row in components] == [5, 5]
+        assert [len(row["components"]) for row in components] == [5, 5, 1]
         assert {c.custom_id for c in more.children} == {
             "music_panel:restart", "music_panel:loop", "music_panel:shuffle",
             "music_panel:autoplay", "music_panel:preset", "music_panel:stats",
             "music_panel:block_duplicates", "music_panel:clear",
-            "music_panel:stop", "music_panel:leave"}
+            "music_panel:stop", "music_panel:leave", "music_panel:panel_delete"}
         more._sync(111)
         autoplay = _panel_child(more, "music_panel:autoplay")
         assert autoplay.style == panel_mod.discord.ButtonStyle.success
@@ -1842,6 +1863,49 @@ class TestMusicPanel:
         assert "requested by Carol" in description
         assert "LOOP QUEUE" in description
         assert "Last skipped" in description and "Song Bad" in description
+
+    @pytest.mark.asyncio
+    async def test_refresh_guild_repost_sends_fresh_and_deletes_old(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+        new_message = SimpleNamespace(edit=AsyncMock())
+        channel = SimpleNamespace(send=AsyncMock(return_value=new_message))
+        old_message = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock(), channel=channel)
+        view.remember_message(111, old_message)
+        await view.refresh_guild(111, repost=True)
+        channel.send.assert_awaited_once()
+        old_message.delete.assert_awaited_once()
+        assert view.panel_message(111) is new_message
+
+    @pytest.mark.asyncio
+    async def test_panel_click_bumps_panel_only_in_voice(self, panel_mod):
+        adapter = _make_panel_adapter()
+        adapter.is_in_voice_channel = lambda gid: True
+        view = panel_mod.build_music_panel_view(adapter)
+        new_message = SimpleNamespace(edit=AsyncMock())
+        channel = SimpleNamespace(send=AsyncMock(return_value=new_message))
+        interaction = _make_panel_interaction()
+        interaction.message = SimpleNamespace(
+            edit=AsyncMock(), delete=AsyncMock(), channel=channel)
+        await _panel_child(view, "music_panel:skip").callback(interaction)
+        channel.send.assert_awaited_once()
+        interaction.message.delete.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_more_delete_panel_button(self, panel_mod):
+        adapter = _make_panel_adapter()
+        adapter.delete_music_panel = AsyncMock(return_value=True)
+        view = panel_mod.build_music_panel_view(adapter)
+        more = panel_mod.MusicMoreView(adapter, view)
+        interaction = _make_panel_interaction()
+        await _panel_child(more, "music_panel:panel_delete").callback(interaction)
+        adapter.delete_music_panel.assert_awaited_once_with(111)
+        assert "deleted" in interaction.response.send_message.await_args.args[0].lower()
+
+        adapter.delete_music_panel.return_value = False
+        interaction = _make_panel_interaction()
+        await _panel_child(more, "music_panel:panel_delete").callback(interaction)
+        assert "no music panel" in interaction.response.send_message.await_args.args[0].lower()
 
 
 class TestPlayMusicForUser:
