@@ -38,6 +38,14 @@ _SCALAR_WORDS = {
 _LEGACY_BOOLEAN_CONFIG_KEYS = frozenset({"updates.pre_update_backup"})
 
 
+def _legacy_boolean_word(key: str, value: str) -> Optional[bool]:
+    """The bool a boolean word spells on a :data:`_LEGACY_BOOLEAN_CONFIG_KEYS` key, else None.
+    Only boolean words: ``null``/``~`` on such a key stay strings, so they cannot turn into a
+    mode the reader maps to ``off`` without the user asking for it."""
+    word = _SCALAR_WORDS.get(value.strip().lower()) if key in _LEGACY_BOOLEAN_CONFIG_KEYS else None
+    return word if isinstance(word, bool) else None
+
+
 def _quoted_bool(stripped: str) -> Optional[bool]:
     """The bool a quoted boolean word spells (``'"true"'`` -> True), else None. Shell-quoted
     YAML scalars (``hermes config set gateway.strict '"true"'``) arrive with the quotes as literal
