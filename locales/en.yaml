@@ -630,7 +630,7 @@ gateway:
     transcript_echo: "**[Voice]** <@{user}>: {text}"
   music:
     unsupported: "Music playback is only available in Discord voice channels."
-    usage: "Usage: `/music <youtube url>` to play, `/music skip|pause|resume|stop|queue|now|leave`, `/music volume <0-100>`."
+    usage: "Usage: `/music <youtube url>` to play, `/music panel` for buttons, `/music skip|pause|resume|stop|queue|now|leave`, `/music volume <0-100>`."
     playing: "▶️ Playing **{title}**"
     queued: "Queued #{position}: **{title}**"
     playlist_more: " (and {count} more tracks queued)"

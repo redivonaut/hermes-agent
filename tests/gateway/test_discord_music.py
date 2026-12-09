@@ -419,6 +419,16 @@ class TestMusicCommand:
         assert "music" in runner._gateway_plain_command_handlers()
 
     @pytest.mark.asyncio
+    async def test_bare_music_posts_panel(self, runner):
+        adapter = _make_music_adapter()
+        adapter.send_music_panel = AsyncMock(return_value=True)
+        event = _make_music_event("/music")
+        self._wire(runner, event, adapter)
+        result = await runner._handle_music_command(event)
+        assert "panel" in result.lower()
+        adapter.send_music_panel.assert_awaited_once_with(111, 123)
+
+    @pytest.mark.asyncio
     async def test_panel_posts_music_panel(self, runner):
         adapter = _make_music_adapter()
         adapter.send_music_panel = AsyncMock(return_value=True)

@@ -406,6 +406,13 @@ class GatewayVoiceMixin:
             return t("gateway.voice.channel_guild_only")
         text = (raw_args or "").strip()
         if not text:
+            # Bare /music opens the control panel (its embed shows the same
+            # now-playing/queue state as the old status reply).
+            if hasattr(adapter, "send_music_panel"):
+                sent = await self._music_call(
+                    adapter.send_music_panel, guild_id, int(event.source.chat_id))
+                if sent:
+                    return t("gateway.music.panel_sent")
             snapshot = adapter.music_status(guild_id)
             if snapshot.get("current") or snapshot.get("queue"):
                 return self._format_music_status(snapshot)
