@@ -480,7 +480,7 @@ class GatewayVoiceMixin:
                 sent = await self._music_call(
                     adapter.send_music_panel, guild_id, int(event.source.chat_id))
                 if sent:
-                    return t("gateway.music.panel_sent")
+                    return ""  # the panel post itself is the reply
             snapshot = adapter.music_status(guild_id)
             if snapshot.get("current") or snapshot.get("queue"):
                 return self._format_music_status(snapshot)
@@ -648,8 +648,16 @@ class GatewayVoiceMixin:
         return t("gateway.music.skipped", title=self._music_safe_title(result.get("title")))
 
     async def _music_pause_resume(self, event, adapter, guild_id, arg, *, pause: bool) -> str:
-        fn = adapter.music_pause if pause else adapter.music_resume
-        result = await self._music_call(fn, guild_id)
+        if pause:
+            result = await self._music_call(adapter.music_pause, guild_id)
+        else:
+            # Resuming a restored queue needs a real voice connection (and
+            # its mixer): join the invoker's VC first on adapters with
+            # panel-style resume, mirroring play.
+            if callable(getattr(adapter, "resume_music_for_user", None)):
+                if error := await self._ensure_music_voice_connected(event, adapter, guild_id):
+                    return error
+            result = await self._music_call(adapter.music_resume, guild_id)
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
         if result.get("already"):
@@ -685,7 +693,7 @@ class GatewayVoiceMixin:
             adapter.send_music_panel, guild_id, int(event.source.chat_id))
         if not sent:
             return t("gateway.music.error_panel_failed")
-        return t("gateway.music.panel_sent")
+        return ""  # the panel post itself is the reply
 
     async def _music_volume_action(self, event, adapter, guild_id, arg) -> str:
         pct = self._parse_music_volume(arg)

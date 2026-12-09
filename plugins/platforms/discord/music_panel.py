@@ -590,7 +590,17 @@ class MusicPanelView(discord.ui.View):
         resume = paused or not has_current
         try:
             if resume:
-                result = await _maybe_await(self._adapter.music_resume(guild_id))
+                # Resume joins the clicker's VC when the bot has no live
+                # connection (restored queue, bot dragged in by hand) —
+                # mirroring the play path; plain music_resume otherwise.
+                resume_for_user = getattr(self._adapter, "resume_music_for_user", None)
+                if callable(resume_for_user):
+                    result = await _maybe_await(resume_for_user(
+                        guild_id, interaction.user.id,
+                        user_name=getattr(interaction.user, "display_name", None),
+                        channel=interaction.channel))
+                else:
+                    result = await _maybe_await(self._adapter.music_resume(guild_id))
             else:
                 result = await _maybe_await(self._adapter.music_pause(guild_id))
         except Exception:  # health: allow BLE001 -- panel actions must answer the clicker, never raise into discord.py

@@ -1583,22 +1583,26 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             @self._client.event
             async def on_voice_state_update(member, before, after):
                 """Track voice channel join/leave events."""
-                bot_guild_ids = set(adapter_self._voice_clients.keys())
-                if not bot_guild_ids:
-                    return
                 guild_id = member.guild.id
-                if guild_id not in bot_guild_ids:
-                    return
                 if member == adapter_self._client.user:
                     # The bot itself: a manual disconnect/kick ends the
                     # restart-restore intent; a move updates the channel to
-                    # rejoin on the next restart.
+                    # rejoin on the next restart. A bot dragged into a VC has
+                    # no VoiceClient/mixer behind the member listing, so for
+                    # guilds with music state, adopt it into a real connection.
                     if after.channel is None and before.channel is not None:
                         adapter_self._forget_music_voice_session(guild_id)
                     elif after.channel is not None and before.channel != after.channel:
                         adapter_self._remember_music_voice_session(
                             guild_id, after.channel.id,
                             adapter_self._voice_text_channels.get(guild_id))
+                        if guild_id not in adapter_self._voice_clients \
+                                and adapter_self._has_music_footprint(guild_id):
+                            adapter_self._music_restore_task = asyncio.create_task(
+                                adapter_self._adopt_music_voice_session(guild_id))
+                    return
+                bot_guild_ids = set(adapter_self._voice_clients.keys())
+                if guild_id not in bot_guild_ids:
                     return
                 joined = before.channel is None and after.channel is not None
                 left = before.channel is not None and after.channel is None
@@ -4575,6 +4579,30 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             logger.info("[Discord] music session restored (guild=%s, track=%s)",
                         guild_id, result.get("title"))
 
+    def _has_music_footprint(self, guild_id: int) -> bool:
+        """True when this guild has music state worth adopting a dragged-in
+        bot for (persisted player state, a canonical panel, or a live player)."""
+        if int(guild_id) in getattr(self, "_music_players", {}) or {}:
+            return True
+        if str(int(guild_id)) in self._music_panels_store():
+            return True
+        state_path = self._music_state_path(guild_id)
+        return state_path is not None and state_path.exists()
+
+    async def _adopt_music_voice_session(self, guild_id: int) -> None:
+        """Establish a real VoiceClient+mixer for a bot dragged into a VC by
+        hand (the member listing shows it in-channel, but no connection
+        exists behind it), then run the usual restore (panel reattach +
+        gated auto-resume)."""
+        entry = self._music_voice_store().get(str(int(guild_id)))
+        if entry is None:
+            return
+        try:
+            await self._restore_music_session(int(guild_id), entry)
+        except Exception:  # health: allow BLE001 -- adoption is best-effort; manual join/play still works
+            logger.debug("[Discord] music voice adoption failed (guild=%s)",
+                         guild_id, exc_info=True)
+
     def _music_bot_in_vc(self, guild_id: int) -> bool:
         try:
             return bool(self.is_in_voice_channel(guild_id))
@@ -4741,11 +4769,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             await self._sweep_stale_music_panels(channel, getattr(message, "id", None))
         return True
 
-    async def play_music_for_user(self, guild_id: int, url: str, *, user_id: Any,
-                                  user_name: Optional[str] = None, channel=None,
-                                  play_next: bool = False) -> dict[str, Any]:
-        """Panel/modal entry point: join the clicker's voice channel (binding the
-        text channel for voice routing), then enqueue via the normal path."""
+    async def _ensure_clicker_voice(self, guild_id: int, user_id: Any,
+                                    user_name: Optional[str], channel=None):
+        """Join/move to the clicker's VC (binding the text channel for voice
+        routing) when the bot has no live connection there. None when ready,
+        else an error dict in the music_* shape."""
         user_vc = await self.get_user_voice_channel(guild_id, str(user_id))
         connected = self.is_in_voice_channel(guild_id)
         vc = getattr(self, "_voice_clients", {}).get(guild_id)
@@ -4770,10 +4798,33 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return {"ok": False, "error_code": "join_failed"}
             if not joined:
                 return {"ok": False, "error_code": "join_failed"}
-        elif not connected:
+            return None
+        if not connected:
             return {"ok": False, "error_code": "not_in_voice"}
+        return None
+
+    async def play_music_for_user(self, guild_id: int, url: str, *, user_id: Any,
+                                  user_name: Optional[str] = None, channel=None,
+                                  play_next: bool = False) -> dict[str, Any]:
+        """Panel/modal entry point: join the clicker's voice channel (binding the
+        text channel for voice routing), then enqueue via the normal path."""
+        error = await self._ensure_clicker_voice(guild_id, user_id, user_name, channel)
+        if error is not None:
+            return error
         return await self.play_music_youtube(
             guild_id, url, requested_by=str(user_id), play_next=play_next)
+
+    async def resume_music_for_user(self, guild_id: int, user_id: Any, *,
+                                    user_name: Optional[str] = None,
+                                    channel=None) -> dict[str, Any]:
+        """Panel Resume entry point: join the clicker's voice channel when the
+        bot has no live connection there (restored queue after a restart, or
+        bot dragged into the VC without one), then resume via the normal
+        path (which ensures the mixer)."""
+        error = await self._ensure_clicker_voice(guild_id, user_id, user_name, channel)
+        if error is not None:
+            return error
+        return await self.music_resume(guild_id)
 
     async def get_user_voice_channel(self, guild_id: int, user_id: str):
         """Return the voice channel the user is currently in, or None."""

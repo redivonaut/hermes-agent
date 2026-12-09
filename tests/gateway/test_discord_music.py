@@ -1339,7 +1339,7 @@ class TestMusicCommand:
         event = _make_music_event("/music")
         self._wire(runner, event, adapter)
         result = await runner._handle_music_command(event)
-        assert "panel" in result.lower()
+        assert result == ""  # panel post itself is the reply; no confirmation text
         adapter.send_music_panel.assert_awaited_once_with(111, 123)
 
     @pytest.mark.asyncio
@@ -1349,7 +1349,7 @@ class TestMusicCommand:
         event = _make_music_event("/music panel")
         self._wire(runner, event, adapter)
         result = await runner._handle_music_command(event)
-        assert "panel" in result.lower()
+        assert result == ""  # panel post itself is the reply; no confirmation text
         adapter.send_music_panel.assert_awaited_once_with(111, 123)
 
     @pytest.mark.asyncio
@@ -1826,3 +1826,44 @@ class TestMusicSessionRestore:
         await _leave(close2)
         close2.assert_awaited_once_with(teardown=True)
         assert adapter._music_voice_sessions["111"]["voice_channel_id"] == 777
+
+    @pytest.mark.asyncio
+    async def test_resume_for_user_joins_clicker_vc(self, tmp_path):
+        adapter, vc_channel, vc, fake_player, _view, _rem = \
+            self._make_restore_adapter(tmp_path)
+        adapter.get_user_voice_channel = AsyncMock(return_value=vc_channel)
+        adapter.build_source = MagicMock(
+            return_value=SimpleNamespace(to_dict=lambda: {"chat_id": "555"}))
+        result = await adapter.resume_music_for_user(
+            111, 1, user_name="User",
+            channel=SimpleNamespace(id=555, name="general"))
+        assert result["ok"] is True
+        vc_channel.connect.assert_awaited_once()
+        assert adapter._voice_clients[111] is vc
+        assert adapter._music_voice_sessions["111"]["voice_channel_id"] == 777
+        fake_player.resume.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_resume_for_user_not_in_voice(self, tmp_path):
+        adapter, vc_channel, _vc, fake_player, _view, _rem = \
+            self._make_restore_adapter(tmp_path)
+        adapter.get_user_voice_channel = AsyncMock(return_value=None)
+        result = await adapter.resume_music_for_user(
+            111, 1, channel=SimpleNamespace(id=555, name="general"))
+        assert result == {"ok": False, "error_code": "not_in_voice"}
+        vc_channel.connect.assert_not_awaited()
+        fake_player.resume.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_adopt_dragged_session_restores(self, tmp_path):
+        adapter, vc_channel, _vc, fake_player, _view, _rem = \
+            self._make_restore_adapter(tmp_path)
+        assert adapter._has_music_footprint(111) is True
+        await adapter._adopt_music_voice_session(111)
+        vc_channel.connect.assert_awaited_once()
+        fake_player.resume.assert_called_once_with()
+        # No music footprint: nothing to adopt (panel cleared, no live
+        # player, no state file in the temp music dir).
+        adapter._music_panels = {}
+        adapter._music_players = {}
+        assert adapter._has_music_footprint(111) is False

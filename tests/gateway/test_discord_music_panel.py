@@ -530,6 +530,30 @@ class TestMusicPanel:
         assert "Resumed" in _reply_text(interaction)
 
     @pytest.mark.asyncio
+    async def test_pause_toggle_resume_joins_clicker_vc(self, panel_mod):
+        # Resume must join the clicker's VC when the bot has no live
+        # connection/mixer (restored queue, or bot dragged into the VC by
+        # hand) — like play, it goes through resume-for-user when available.
+        adapter = _make_panel_adapter()
+        adapter.resume_music_for_user = AsyncMock(
+            return_value={"ok": True, "title": "Restored Song"})
+        original_status = adapter.music_status
+        adapter.music_status = lambda gid: {
+            **original_status(gid), "current": None, "paused": False,
+            "queue": [{"title": "Restored Song",
+                       "url": "https://www.youtube.com/watch?v=r",
+                       "duration": 10, "requested_by_name": "Alice"}]}
+        view = panel_mod.build_music_panel_view(adapter)
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:pause").callback(interaction)
+        adapter.resume_music_for_user.assert_awaited_once()
+        args, kwargs = adapter.resume_music_for_user.await_args
+        assert args == (111, 1)
+        assert kwargs["channel"] is interaction.channel
+        adapter.music_resume.assert_not_called()
+        assert "Resumed" in _reply_text(interaction)
+
+    @pytest.mark.asyncio
     async def test_control_buttons(self, panel_mod):
         adapter = _make_panel_adapter()
         view = panel_mod.build_music_panel_view(adapter)

@@ -721,7 +721,6 @@ gateway:
     error_nothing_to_undo: "There's no recent skip to undo."
     error_bad_seek: "Use `/music seek 1:30`, `/music seek +10`, or `/music seek -10`."
     error_bad_sleep: "Use `/music sleep 30` (minutes), `/music sleep track`, or `/music sleep off`."
-    panel_sent: "🎛 Music panel posted above — use its buttons to control playback."
     panel_deleted: "🗑️ Music panel deleted. Run `/music panel` to bring it back."
     error_no_panel: "There's no music panel to delete here — post one with `/music panel` first."
     error_generic: "Music playback failed unexpectedly."
