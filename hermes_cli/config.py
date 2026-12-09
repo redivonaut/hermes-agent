@@ -56,7 +56,7 @@ from hermes_cli.config_backend import (
 from hermes_cli.config_read_errors import (
     _CONFIG_PARSE_FAILURES, _FIX_PERMS, _FIX_YAML, EmptyConfigRead, FailedConfigRead, _backups_dir_display,
     _mark_empty_read_saved, _refuse_empty_read_overwrite, _refuse_failed_read, _refuse_overwrite,
-    _warn_config_parse_failure, _yaml_error_details, _yaml_error_location)
+    _warn_config_parse_failure, _yaml_error_details, _yaml_error_location, section_mapping)
 
 logger = logging.getLogger(__name__)
 
@@ -1550,7 +1550,7 @@ def _normalize_max_turns_config(config: dict[str, Any]) -> dict[str, Any]:
     """Move legacy root-level ``max_turns`` under ``agent``; the schema default is injected only
     when the user set max_turns somewhere (so save_config can otherwise omit it)."""
     config = dict(config)
-    agent_config = dict(config.get("agent") or {})
+    agent_config = section_mapping(config, "agent")
     if "max_turns" in config and "max_turns" not in agent_config:
         agent_config["max_turns"] = config["max_turns"]
     if agent_config or "agent" in config:  # a sparse save must not grow an `agent: {}` section
@@ -2114,11 +2114,10 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
                 user_config = read_config_doc(config_path) or {}
                 _CONFIG_PARSE_FAILURES.pop(path_key, None)  # the file reads now (a transient error left the record)
 
-                if "max_turns" in user_config:
-                    agent_user_config = dict(user_config.get("agent") or {})
-                    if agent_user_config.get("max_turns") is None:
+                if "agent" in user_config or "max_turns" in user_config:  # non-mapping `agent:` -> defaults (#144067)
+                    agent_user_config = user_config["agent"] = section_mapping(user_config, "agent")
+                    if "max_turns" in user_config and agent_user_config.get("max_turns") is None:
                         agent_user_config["max_turns"] = user_config["max_turns"]
-                    user_config["agent"] = agent_user_config
                     user_config.pop("max_turns", None)
 
                 config = _deep_merge(config, user_config)
