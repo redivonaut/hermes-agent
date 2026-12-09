@@ -34,14 +34,12 @@ from typing import Any, Optional
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 try:
-    from music_lyrics import (_parse_vtt_text, _strip_synced_timestamps,
-                              _synced_window, parse_synced_lyrics, parse_vtt_timed)
+    from music_lyrics import (_synced_window, parse_synced_lyrics, parse_vtt_timed)
     from music_sources import (MusicPlaybackError, _SPOTIFY_HOSTS,
                                _YOUTUBE_HOSTS, _youtube_video_id,
                                normalize_media_url)
 except ImportError:  # package-relative load (same fallback as the adapter)
-    from .music_lyrics import (_parse_vtt_text, _strip_synced_timestamps,
-                               _synced_window, parse_synced_lyrics, parse_vtt_timed)
+    from .music_lyrics import (_synced_window, parse_synced_lyrics, parse_vtt_timed)
     from .music_sources import (MusicPlaybackError, _SPOTIFY_HOSTS,
                                 _YOUTUBE_HOSTS, _youtube_video_id,
                                 normalize_media_url)

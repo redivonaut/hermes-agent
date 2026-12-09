@@ -663,6 +663,51 @@ class TestMusicPanel:
         assert view.panel_message(111) is new_message
 
     @pytest.mark.asyncio
+    async def test_refresh_reads_player_snapshot_once(self, panel_mod):
+        # One snapshot read per refresh, shared by control sync, status
+        # text, and the banner thumbnail (edit and repost paths alike).
+        adapter = _make_panel_adapter()
+        calls = [0]
+        original_status = adapter.music_status
+
+        def counting_status(gid):
+            calls[0] += 1
+            return original_status(gid)
+
+        adapter.music_status = counting_status
+        view = panel_mod.build_music_panel_view(adapter)
+        new_message = SimpleNamespace(edit=AsyncMock())
+        channel = SimpleNamespace(send=AsyncMock(return_value=new_message))
+        old_message = SimpleNamespace(
+            edit=AsyncMock(), delete=AsyncMock(), channel=channel)
+        view.remember_message(111, old_message)
+
+        await view.refresh_guild(111)
+        assert calls[0] == 1
+
+        calls[0] = 0
+        await view.refresh_guild(111, repost=True)
+        assert calls[0] == 1
+
+    @pytest.mark.asyncio
+    async def test_more_refresh_reads_player_snapshot_once(self, panel_mod):
+        adapter = _make_panel_adapter()
+        calls = [0]
+        original_status = adapter.music_status
+
+        def counting_status(gid):
+            calls[0] += 1
+            return original_status(gid)
+
+        adapter.music_status = counting_status
+        view = panel_mod.build_music_panel_view(adapter)
+        view.remember_message(111, SimpleNamespace(edit=AsyncMock()))
+        more = panel_mod.MusicMoreView(adapter, view)
+        interaction = _make_panel_interaction()
+        await more._refresh_all(interaction)
+        assert calls[0] == 1
+
+    @pytest.mark.asyncio
     async def test_panel_click_bumps_panel_only_in_voice(self, panel_mod):
         adapter = _make_panel_adapter()
         adapter.is_in_voice_channel = lambda gid: True

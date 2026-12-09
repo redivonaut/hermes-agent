@@ -161,8 +161,12 @@ def _lyrics_panel_lines(snapshot: dict) -> list[str]:
     return [t("platform.discord.music_panel.lyrics_sync_unavailable")]
 
 
-def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[str]:
-    snapshot = adapter.music_status(guild_id)
+def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10,
+                 snapshot: Optional[dict[str, Any]] = None) -> list[str]:
+    """Render status text. ``snapshot`` lets a caller reuse the player state
+    it already read (e.g. the enclosing panel refresh); otherwise read it."""
+    if snapshot is None:
+        snapshot = _status_snapshot(adapter, guild_id)
     current = snapshot.get("current")
     queue = snapshot.get("queue") or []
     lines: list[str] = []
@@ -239,14 +243,19 @@ def _format_panel_stats(stats: dict) -> str:
     return "\n".join(lines)
 
 
-def build_music_panel_embed(adapter: Any, guild_id: int) -> discord.Embed:
+def build_music_panel_embed(adapter: Any, guild_id: int, *,
+                            snapshot: Optional[dict[str, Any]] = None) -> discord.Embed:
+    """Build the panel embed. One snapshot feeds both the status text and the
+    banner thumbnail, so a refresh reads the player state only once."""
+    if snapshot is None:
+        snapshot = _status_snapshot(adapter, guild_id)
     embed = discord.Embed(
         title=t("platform.discord.music_panel.title"),
-        description="\n".join(status_lines(adapter, guild_id, queue_limit=5)),
+        description="\n".join(status_lines(adapter, guild_id, queue_limit=5,
+                                           snapshot=snapshot)),
         color=discord.Color.blurple(),
     )
-    snapshot = adapter.music_status(guild_id)
-    current = snapshot.get("current") if isinstance(snapshot, dict) else None
+    current = snapshot.get("current")
     thumbnail = current.get("thumbnail") if isinstance(current, dict) else None
     if isinstance(thumbnail, str) and thumbnail.startswith(("http://", "https://")):
         # Full-width banner image rather than the small corner thumbnail.
@@ -271,6 +280,23 @@ async def _maybe_await(value):
     if hasattr(value, "__await__"):
         return await value
     return value
+
+
+def _status_snapshot(adapter: Any, guild_id: int) -> dict[str, Any]:
+    """Best-effort player snapshot for cosmetic panel work.
+
+    Rendering one refresh needs the same snapshot several times (control
+    states, status lines, banner thumbnail). Reading it once and sharing it
+    avoids rebuilding the whole snapshot — queue dicts, sorted stats, lyrics
+    window — for every consumer. A failed/non-dict read yields ``{}`` so
+    callers render the idle state without duplicating error handling.
+    """
+    try:
+        snapshot = adapter.music_status(guild_id)
+    except Exception:  # health: allow BLE001 -- panel refresh is cosmetic
+        logger.debug("[Discord] music panel status read failed (guild=%s)", guild_id, exc_info=True)
+        return {}
+    return snapshot if isinstance(snapshot, dict) else {}
 
 
 async def _defer_ephemeral(interaction) -> bool:
@@ -396,19 +422,15 @@ class MusicPanelView(discord.ui.View):
         finally:
             lock.release()
 
-    def _sync_dynamic_controls(self, guild_id: int) -> None:
+    def _sync_dynamic_controls(self, guild_id: int,
+                               snapshot: Optional[dict[str, Any]] = None) -> None:
         """Reflect playback state on the shared view before an edit: playback
         buttons disable while idle, and the Pause/Resume toggle flips label,
         emoji, and style with the paused state. Each message carries its own
         component snapshot, so syncing per edit is correct per guild.
-        Best-effort."""
-        try:
-            snapshot = self._adapter.music_status(guild_id)
-        except Exception:  # health: allow BLE001 -- control sync is cosmetic
-            logger.debug("[Discord] music panel control sync failed", exc_info=True)
-            return
-        if not isinstance(snapshot, dict):
-            return
+        Best-effort. Pass the refresh's snapshot to avoid a second read."""
+        if snapshot is None:
+            snapshot = _status_snapshot(self._adapter, guild_id)
         by_id = {getattr(c, "custom_id", None): c for c in self.children}
         playing = snapshot.get("current") is not None
         paused = bool(snapshot.get("paused"))
@@ -437,15 +459,18 @@ class MusicPanelView(discord.ui.View):
                                  if snapshot.get("lyrics_sync_enabled")
                                  else discord.ButtonStyle.secondary)
 
-    async def _edit_panel_message(self, guild_id: int, message) -> None:
-        self._sync_dynamic_controls(guild_id)
+    async def _edit_panel_message(self, guild_id: int, message,
+                                  snapshot: dict[str, Any]) -> None:
+        self._sync_dynamic_controls(guild_id, snapshot)
         try:
             await message.edit(
-                embed=build_music_panel_embed(self._adapter, guild_id), view=self)
+                embed=build_music_panel_embed(self._adapter, guild_id,
+                                              snapshot=snapshot), view=self)
         except discord.HTTPException:
             logger.debug("[Discord] music panel refresh edit failed", exc_info=True)
 
-    async def _repost_panel_message(self, guild_id: int, message) -> bool:
+    async def _repost_panel_message(self, guild_id: int, message,
+                                    snapshot: dict[str, Any]) -> bool:
         """Send a fresh panel at the channel bottom, then delete the old one.
 
         Editing never moves a message in Discord, so delete+repost is the
@@ -456,10 +481,11 @@ class MusicPanelView(discord.ui.View):
         send = getattr(channel, "send", None)
         if not callable(send):
             return False
-        self._sync_dynamic_controls(guild_id)
+        self._sync_dynamic_controls(guild_id, snapshot)
         try:
             new_message = await _maybe_await(send(
-                embed=build_music_panel_embed(self._adapter, guild_id), view=self))
+                embed=build_music_panel_embed(self._adapter, guild_id,
+                                              snapshot=snapshot), view=self))
         except Exception:  # health: allow BLE001 -- repost is cosmetic; edit fallback follows
             logger.debug("[Discord] music panel repost send failed", exc_info=True)
             return False
@@ -472,7 +498,8 @@ class MusicPanelView(discord.ui.View):
                 logger.debug("[Discord] music panel old-message delete failed", exc_info=True)
         return True
 
-    async def _refresh_panel_message(self, guild_id: int, message, *, repost: bool) -> None:
+    async def _refresh_panel_message(self, guild_id: int, message, *, repost: bool,
+                                     snapshot: Optional[dict[str, Any]] = None) -> None:
         async with self.panel_operation(guild_id):
             # Re-read under the lock: a concurrent refresh may already have
             # replaced (and deleted) the message we were handed, and the
@@ -482,11 +509,15 @@ class MusicPanelView(discord.ui.View):
                 return
             if self._last_messages.get(int(guild_id)) is None:
                 self.remember_message(guild_id, current)
+            # One read feeds the control sync and the embed, including the
+            # edit fallback if a repost fails — no duplicate snapshot builds.
+            if snapshot is None:
+                snapshot = _status_snapshot(self._adapter, int(guild_id))
             if repost:
                 # Shielded: the scheduler may cancel this task mid-repost;
                 # the send+remember+delete sequence must still settle.
                 repost_task = asyncio.ensure_future(
-                    self._repost_panel_message(int(guild_id), current))
+                    self._repost_panel_message(int(guild_id), current, snapshot))
                 try:
                     reposted = await self._await_shielded(repost_task)
                 except Exception:  # health: allow BLE001 -- repost is cosmetic; edit fallback follows
@@ -494,7 +525,7 @@ class MusicPanelView(discord.ui.View):
                     reposted = False
                 if reposted:
                     return
-            await self._edit_panel_message(int(guild_id), current)
+            await self._edit_panel_message(int(guild_id), current, snapshot)
 
     async def _refresh(self, interaction: discord.Interaction) -> None:
         guild_id = interaction.guild.id if interaction.guild else None
@@ -524,14 +555,17 @@ class MusicPanelView(discord.ui.View):
             logger.debug("[Discord] music panel voice-state check failed", exc_info=True)
             return False
 
-    async def refresh_guild(self, guild_id: int, *, repost: bool = False) -> None:
+    async def refresh_guild(self, guild_id: int, *, repost: bool = False,
+                            snapshot: Optional[dict[str, Any]] = None) -> None:
         """Re-render the remembered panel for a guild. ``repost`` (track
         changes) bumps it to the channel bottom; the default edits in place
-        (lyric-line/progress-tick refreshes must not churn delete+repost)."""
+        (lyric-line/progress-tick refreshes must not churn delete+repost).
+        ``snapshot`` lets callers that already read the player state reuse it."""
         message = self._last_messages.get(int(guild_id))
         if message is None:
             return
-        await self._refresh_panel_message(int(guild_id), message, repost=repost)
+        await self._refresh_panel_message(int(guild_id), message, repost=repost,
+                                          snapshot=snapshot)
 
     async def _run(self, interaction: discord.Interaction, factory, ok_key: str) -> None:
         if not await _gate(self._adapter, interaction):
@@ -729,16 +763,13 @@ class MusicMoreView(discord.ui.View):
         self._adapter = adapter
         self._panel_view = panel_view
 
-    def _sync(self, guild_id: int) -> None:
+    def _sync(self, guild_id: int,
+              snapshot: Optional[dict[str, Any]] = None) -> None:
         """Autoplay highlights while on, Preset names the current preset,
-        Restart disables while idle. Best-effort, like the main panel."""
-        try:
-            snapshot = self._adapter.music_status(guild_id)
-        except Exception:  # health: allow BLE001 -- control sync is cosmetic
-            logger.debug("[Discord] music More-panel control sync failed", exc_info=True)
-            return
-        if not isinstance(snapshot, dict):
-            return
+        Restart disables while idle. Best-effort, like the main panel. Pass
+        the refresh's snapshot to avoid a second player-state read."""
+        if snapshot is None:
+            snapshot = _status_snapshot(self._adapter, guild_id)
         by_id = {getattr(c, "custom_id", None): c for c in self.children}
         autoplay_item = by_id.get("music_panel:autoplay")
         if autoplay_item is not None:
@@ -761,10 +792,12 @@ class MusicMoreView(discord.ui.View):
     async def _refresh_all(self, interaction: discord.Interaction) -> None:
         guild_id = interaction.guild.id if interaction.guild else None
         if guild_id is not None:
-            self._sync(guild_id)
+            # Both this view and the main panel render from the same state.
+            snapshot = _status_snapshot(self._adapter, guild_id)
+            self._sync(guild_id, snapshot)
             refresh = getattr(self._panel_view, "refresh_guild", None) if self._panel_view else None
             if callable(refresh):
-                await _maybe_await(refresh(guild_id))
+                await _maybe_await(refresh(guild_id, snapshot=snapshot))
         message = interaction.message
         if message is not None:
             try:
