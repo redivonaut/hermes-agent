@@ -21,6 +21,7 @@ _ERROR_CODES = {
     "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
     "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
     "not_in_voice", "join_failed", "invalid_position", "bad_loop_mode", "no_results",
+    "no_previous", "nothing_to_undo", "bad_seek", "bad_sleep",
 }
 
 
@@ -62,6 +63,12 @@ def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[
         if snapshot.get("paused"):
             line += t("gateway.music.paused_suffix")
         lines.append(line)
+        position = _fmt_duration(snapshot.get("position_seconds"))
+        duration = _fmt_duration(current.get("duration"))
+        if position and duration and snapshot.get("remaining_seconds") is not None:
+            remaining = _fmt_duration(snapshot.get("remaining_seconds"))
+            lines.append(t("platform.discord.music_panel.progress_line",
+                           position=position, duration=duration, remaining=remaining))
     else:
         lines.append(t("platform.discord.music_panel.idle"))
     for i, track in enumerate(queue[:queue_limit], 1):
@@ -76,6 +83,20 @@ def status_lines(adapter: Any, guild_id: int, *, queue_limit: int = 10) -> list[
     loop_mode = snapshot.get("loop_mode")
     if loop_mode and loop_mode != "off":
         lines.append(t("platform.discord.music_panel.loop_line", mode=loop_mode))
+    eta = snapshot.get("queue_remaining_seconds")
+    if isinstance(eta, (int, float)) and eta > 0:
+        eta_text = _fmt_duration(eta)
+        if eta_text:
+            lines.append(t("platform.discord.music_panel.queue_eta_line", eta=eta_text))
+    if snapshot.get("sleep_after_track"):
+        lines.append(t("platform.discord.music_panel.sleep_after_track_line"))
+    else:
+        sleep_remaining = snapshot.get("sleep_remaining_seconds")
+        if isinstance(sleep_remaining, (int, float)):
+            sleep_text = _fmt_duration(sleep_remaining)
+            if sleep_text:
+                lines.append(t("platform.discord.music_panel.sleep_in_line",
+                               duration=sleep_text))
     last_skipped = snapshot.get("last_skipped")
     if last_skipped:
         lines.append(t("platform.discord.music_panel.last_skipped_line",
@@ -139,6 +160,9 @@ class MusicPanelView(discord.ui.View):
             message = interaction.message
         if message is None or guild_id is None:
             return
+        # A clicked panel becomes the auto-refreshed one (matters for panels
+        # posted before a gateway restart, which aren't remembered yet).
+        self.remember_message(guild_id, message)
         await self._edit_panel_message(guild_id, message)
 
     async def refresh_guild(self, guild_id: int) -> None:
@@ -158,9 +182,12 @@ class MusicPanelView(discord.ui.View):
             logger.debug("[Discord] music panel action failed", exc_info=True)
             result = {"ok": False, "error_code": "generic"}
         if result.get("ok"):
+            position = result.get("position", "?")
+            if "position_seconds" in result:
+                position = _fmt_duration(result.get("position_seconds")) or "0:00"
             fmt = {"title": result.get("title") or "?",
                    "count": result.get("cleared", result.get("count", 0)),
-                   "position": result.get("position", "?"),
+                   "position": position,
                    "percent": round(float(result.get("volume", 0)) * 100) if "volume" in result else 0}
             await interaction.response.send_message(t(ok_key, **fmt), ephemeral=True)
         else:
@@ -198,6 +225,41 @@ class MusicPanelView(discord.ui.View):
         await self._run(interaction,
                         lambda gid: _maybe_await(self._adapter.music_resume(gid)),
                         "gateway.music.resumed")
+
+    @discord.ui.button(label="Previous", custom_id="music_panel:back",
+                       emoji="⏮️", style=discord.ButtonStyle.secondary)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._run(interaction,
+                        lambda gid: _maybe_await(self._adapter.music_back(gid)),
+                        "gateway.music.back_playing")
+
+    @discord.ui.button(label="Restart", custom_id="music_panel:restart",
+                       emoji="🔄", style=discord.ButtonStyle.secondary)
+    async def restart_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._run(interaction,
+                        lambda gid: _maybe_await(self._adapter.music_restart(gid)),
+                        "gateway.music.restarted")
+
+    @discord.ui.button(label="-10s", custom_id="music_panel:seek_back10",
+                       emoji="⏪", style=discord.ButtonStyle.secondary)
+    async def seek_back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._run(interaction,
+                        lambda gid: _maybe_await(self._adapter.music_seek_by(gid, -10.0)),
+                        "gateway.music.seeked")
+
+    @discord.ui.button(label="+10s", custom_id="music_panel:seek_fwd10",
+                       emoji="⏩", style=discord.ButtonStyle.secondary)
+    async def seek_fwd_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._run(interaction,
+                        lambda gid: _maybe_await(self._adapter.music_seek_by(gid, 10.0)),
+                        "gateway.music.seeked")
+
+    @discord.ui.button(label="Undo skip", custom_id="music_panel:undo",
+                       emoji="↩️", style=discord.ButtonStyle.secondary)
+    async def undo_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._run(interaction,
+                        lambda gid: _maybe_await(self._adapter.music_undo(gid)),
+                        "gateway.music.undo_skip")
 
     @discord.ui.button(label="Stop", custom_id="music_panel:stop",
                        emoji="⏹️", style=discord.ButtonStyle.danger)
@@ -280,6 +342,7 @@ class MusicPanelView(discord.ui.View):
             lambda gid: _maybe_await(
                 self._adapter.music_set_volume(gid, int(select.values[0]) / 100.0)),
             "gateway.music.volume_set")
+
 
 
 class MusicUrlModal(discord.ui.Modal):

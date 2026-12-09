@@ -864,6 +864,7 @@ discord:
     music_gain: 0.9        # /music playback loudness (0.0–1.0); /music volume overrides per guild
     music_duck_gain: 0.15  # music loudness while the bot is speaking over it
     music_announce_enabled: true  # speak "Now playing …" whenever a track starts (set false to silence)
+    music_display_enabled: true   # presence + voice-channel status follow the current track (set false to silence)
     ack_enabled: true      # speak a short phrase before the first tool call of a turn
     ack_phrases:           # picked at random; set to [] to disable the spoken ack
       - "Let me look into that."
@@ -891,6 +892,12 @@ Notes:
 /music search <terms>   List the top YouTube matches for search terms
 /music skip             Skip the current track
 /music pause|resume     Pause / resume playback
+/music back             Play the previous track (current goes back to the queue head; restarts if none)
+/music restart          Restart the current track from the beginning
+/music seek <1:30|+10|-10>  Jump to a position, or forwards/backwards by seconds
+/music forward|rewind [secs]  Seek by 30s (or the given amount)
+/music undo             Undo the last skip (replacement track returns to the queue head)
+/music sleep [minutes|track|off]  Stop after N minutes (or this track); bare /music sleep shows the timer
 /music stop             Stop playback and clear the queue (bot stays in the VC)
 /music queue            Show the current track and what's queued
 /music now              Show the current track
@@ -910,7 +917,9 @@ Notes:
 - Setup: the bot needs **Connect + Speak** (see [Voice Mode](../features/voice-mode.md#1-discord-bot-permissions)) and `ffmpeg`; `yt-dlp` ships in the `discord` extra and lazy-installs on first use (`hermes pm install --extra discord`).
 - `/music` installs the voice mixer on the live connection if `voice_fx` never did, so music works without enabling the ambient bed/acks. Playback counts as activity for the inactivity timer.
 - Control is via the `/music` command only — there is no agent music tool, so spoken requests in the channel ("Hermes, skip this") are transcribed for the agent but don't drive playback. Use headphones: with room speakers, the bot's mic feed can pick up the music itself.
-- `/music panel` posts a persistent button panel (Play a link / Search / Skip / Pause / Resume / Stop / Queue / Leave / Loop / Shuffle / Clear / Play next + volume dropdown); button clicks are gated to the same allowlist as slash commands, results are ephemeral, and the panel embed re-renders the now-playing state after each action and whenever a track starts or ends. Panels keep working across gateway restarts. Search opens a modal and offers the top matches in a picker. (`remove`/`move` are slash-only.)
+- `/music panel` posts a persistent button panel (Play a link / Search / Skip / Pause / Resume / Previous / Restart / −10s / +10s / Undo skip / Stop / Queue / Leave / Loop / Shuffle / Clear / Play next + volume dropdown; the sleep timer is set with `/music sleep` but shows on the panel); button clicks are gated to the same allowlist as slash commands, results are ephemeral, and the panel embed re-renders the now-playing state after each action and whenever a track starts or ends. Panels are permanent — the view has no expiry and keeps working across gateway restarts (pin one in the channel if you like; if the message is deleted, post a fresh one with `/music panel`). Search opens a modal and offers the top matches in a picker. (`remove`/`move` are slash-only.)
+- **Progress & sleep timer** — `/music now`, `/music queue`, and the panel show elapsed/total time, time remaining, and (when every duration is known) when the queue will finish. `/music sleep 30` stops playback and clears the queue after 30 minutes; `/music sleep track` stops after the current track instead of advancing; `/music sleep off` cancels. The timer is not persisted across gateway restarts.
+- **Now-playing display** — while a track plays, the bot's presence reads "Listening to {title}" and the voice channel's status line shows 🎵 {title} (⏸ when paused); both clear when playback stops and the queue drains. The channel status needs the bot's **Manage Channels** permission and is best-effort (Discord rate-limits channel edits, so rapid skips coalesce). Set `discord.voice_fx.music_display_enabled: false` to turn both off.
 - Queue lines show who requested each track. Playback is loudness-normalized (ffmpeg `loudnorm`, −16 LUFS) so quiet and loud uploads sit at one level. If the last human leaves the voice channel, music auto-pauses (it does not auto-resume — press Resume when you are back). A queued track that can't be loaded is skipped and announced in the bound text channel; the panel and `/music queue` keep a "last skipped" line. Loop applies only to tracks that finish naturally — skipping, or a load failure, always advances.
 - The queue, volume, and loop mode persist per server (`<HERMES_HOME>/discord-music/<guild>.json`) across gateway restarts — `/music resume` (or any play) picks up where things left off, with the interrupted track back at the head of the queue. `stop`/`leave` clear the saved state.
 - When a track starts, Hermes speaks "Now playing …" over it (the mixer ducks the music) using your configured TTS provider; set `discord.voice_fx.music_announce_enabled: false` to silence announcements. Announcements are skipped while Hermes is already speaking, and loop-track replays aren't re-announced.

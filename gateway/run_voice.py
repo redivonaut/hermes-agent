@@ -300,7 +300,7 @@ class GatewayVoiceMixin:
 
     # --- /music (YouTube playback in the bound Discord voice channel) ---
 
-    _MUSIC_VERBS = {"play", "next", "playnext", "search", "skip", "pause", "resume", "stop", "queue", "now", "status", "volume", "leave", "panel", "loop", "shuffle", "remove", "move", "clear"}
+    _MUSIC_VERBS = {"play", "next", "playnext", "search", "skip", "pause", "resume", "back", "previous", "restart", "seek", "forward", "rewind", "undo", "sleep", "stop", "queue", "now", "status", "progress", "volume", "leave", "panel", "loop", "shuffle", "remove", "move", "clear"}
 
     @staticmethod
     async def _music_call(fn, *args, **kwargs):
@@ -314,7 +314,8 @@ class GatewayVoiceMixin:
         return t(f"gateway.music.error_{code}") if code in {
             "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
             "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected", "numpy_missing",
-            "invalid_position", "bad_loop_mode", "no_results",
+            "invalid_position", "bad_loop_mode", "no_results", "no_previous",
+            "nothing_to_undo", "bad_seek", "bad_sleep",
         } else t("gateway.music.error_generic")
 
     @staticmethod
@@ -335,6 +336,17 @@ class GatewayVoiceMixin:
         safe = str(name).replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
         return t("gateway.music.requested_by", name=safe)
 
+    def _music_sleep_status_line(self, snapshot: dict) -> str:
+        """Sleep-timer line for a status snapshot ("" when no timer is set)."""
+        if snapshot.get("sleep_after_track"):
+            return t("gateway.music.sleep_status_after")
+        remaining = snapshot.get("sleep_remaining_seconds")
+        if isinstance(remaining, (int, float)):
+            duration = self._format_track_duration(remaining)
+            if duration:
+                return t("gateway.music.sleep_status_in", duration=duration)
+        return ""
+
     def _format_music_status(self, snapshot: dict, *, queue_only: bool = False) -> str:
         current = snapshot.get("current") if isinstance(snapshot, dict) else None
         queue = snapshot.get("queue") or []
@@ -348,9 +360,17 @@ class GatewayVoiceMixin:
         lines: list[str] = []
         if current:
             dur = self._format_track_duration(current.get("duration"))
+            pos = self._format_track_duration(snapshot.get("position_seconds"))
             line = t("gateway.music.now_playing", title=current.get("title") or "?")
-            if dur:
+            if dur and pos:
+                remaining = self._format_track_duration(
+                    snapshot.get("remaining_seconds"))
+                line += t("gateway.music.progress_suffix", position=pos,
+                          duration=dur, remaining=remaining or "?")
+            elif dur:
                 line += f" ({dur})"
+            elif pos:
+                line += f" ({pos})"
             line += self._music_requester_suffix(current)
             if snapshot.get("paused"):
                 line += t("gateway.music.paused_suffix")
@@ -360,6 +380,14 @@ class GatewayVoiceMixin:
         loop_mode = snapshot.get("loop_mode") if isinstance(snapshot, dict) else None
         if loop_mode and loop_mode != "off":
             lines.append(t("gateway.music.loop_status", mode=loop_mode))
+        if isinstance(snapshot, dict):
+            if sleep_line := self._music_sleep_status_line(snapshot):
+                lines.append(sleep_line)
+            eta = snapshot.get("queue_remaining_seconds")
+            if isinstance(eta, (int, float)) and eta > 0:
+                eta_text = self._format_track_duration(eta)
+                if eta_text:
+                    lines.append(t("gateway.music.queue_eta", eta=eta_text))
         if last_skipped:
             lines.append(t("gateway.music.last_skipped",
                            title=last_skipped.get("title") or "?"))
@@ -456,6 +484,14 @@ class GatewayVoiceMixin:
             "search": self._music_search_action,
             "move": self._music_move_action,
             "skip": self._music_skip,
+            "back": self._music_back_action,
+            "previous": self._music_back_action,
+            "restart": self._music_restart_action,
+            "seek": self._music_seek_action,
+            "forward": functools.partial(self._music_seek_by_action, direction=1.0),
+            "rewind": functools.partial(self._music_seek_by_action, direction=-1.0),
+            "undo": self._music_undo_action,
+            "sleep": self._music_sleep_action,
             "pause": functools.partial(self._music_pause_resume, pause=True),
             "resume": functools.partial(self._music_pause_resume, pause=False),
             "stop": self._music_stop,
@@ -463,6 +499,7 @@ class GatewayVoiceMixin:
             "queue": functools.partial(self._music_status_action, queue_only=True),
             "now": self._music_status_action,
             "status": self._music_status_action,
+            "progress": self._music_status_action,
             "volume": self._music_volume_action,
             "panel": self._music_panel_action,
             "loop": self._music_loop_action,
@@ -635,6 +672,145 @@ class GatewayVoiceMixin:
         if not result.get("ok"):
             return self._music_error_reply(result.get("error_code"))
         return t("gateway.music.cleared_queue", count=result.get("cleared", 0))
+
+    async def _music_back_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_back"):
+            return t("gateway.music.unsupported")
+        result = await self._music_call(adapter.music_back, guild_id)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        key = "gateway.music.restarted" if result.get("restarted") else "gateway.music.back_playing"
+        return t(key, title=result.get("title") or "?")
+
+    async def _music_undo_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_undo"):
+            return t("gateway.music.unsupported")
+        result = await self._music_call(adapter.music_undo, guild_id)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.undo_skip", title=result.get("title") or "?")
+
+    async def _music_restart_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_restart"):
+            return t("gateway.music.unsupported")
+        result = await self._music_call(adapter.music_restart, guild_id)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.restarted", title=result.get("title") or "?")
+
+    def _music_seek_reply(self, result: dict) -> str:
+        position = self._format_track_duration(result.get("position_seconds")) or "0:00"
+        return t("gateway.music.seeked", title=result.get("title") or "?", position=position)
+
+    async def _music_seek_action(self, event, adapter, guild_id, arg) -> str:
+        if not hasattr(adapter, "music_seek"):
+            return t("gateway.music.unsupported")
+        parsed = self._parse_music_seek(arg)
+        if parsed is None:
+            return t("gateway.music.error_bad_seek")
+        kind, value = parsed
+        fn = adapter.music_seek if kind == "absolute" else adapter.music_seek_by
+        result = await self._music_call(fn, guild_id, value)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return self._music_seek_reply(result)
+
+    async def _music_seek_by_action(self, event, adapter, guild_id, arg, *, direction: float) -> str:
+        if not hasattr(adapter, "music_seek_by"):
+            return t("gateway.music.unsupported")
+        delta = self._parse_music_seek_delta(arg)
+        if delta is None:
+            return t("gateway.music.error_bad_seek")
+        result = await self._music_call(adapter.music_seek_by, guild_id, direction * delta)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return self._music_seek_reply(result)
+
+    async def _music_sleep_action(self, event, adapter, guild_id, arg) -> str:
+        token = (arg or "").strip().split()[0].lower() if (arg or "").strip() else ""
+        if not token:
+            snapshot = adapter.music_status(guild_id)
+            return self._music_sleep_status_line(snapshot) or t("gateway.music.sleep_status_off")
+        if token in {"off", "cancel", "none", "0"}:
+            if not hasattr(adapter, "music_sleep_off"):
+                return t("gateway.music.unsupported")
+            result = await self._music_call(adapter.music_sleep_off, guild_id)
+            if not result.get("ok"):
+                return self._music_error_reply(result.get("error_code"))
+            return t("gateway.music.sleep_off")
+        if token in {"track", "end", "current", "after"}:
+            if not hasattr(adapter, "music_sleep_after_track"):
+                return t("gateway.music.unsupported")
+            result = await self._music_call(adapter.music_sleep_after_track, guild_id)
+            if not result.get("ok"):
+                return self._music_error_reply(result.get("error_code"))
+            return t("gateway.music.sleep_after_track_set")
+        seconds = self._parse_music_duration_token(token)
+        if seconds is None:
+            return t("gateway.music.error_bad_sleep")
+        # A bare number is minutes; a suffixed/colon token is a duration.
+        minutes = seconds / 60.0 if (":" in token or token[-1].isalpha()) else seconds
+        if not hasattr(adapter, "music_sleep_minutes"):
+            return t("gateway.music.unsupported")
+        result = await self._music_call(adapter.music_sleep_minutes, guild_id, minutes)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        duration = self._format_track_duration(
+            result.get("sleep_remaining_seconds")) or "?"
+        return t("gateway.music.sleep_set", duration=duration)
+
+    @staticmethod
+    def _parse_music_duration_token(token: str) -> Optional[float]:
+        """Duration token to seconds: ``1:30``, ``90``, ``90s``, ``2m``, ``1h``."""
+        text = (token or "").strip().lower()
+        if not text:
+            return None
+        if ":" in text:
+            parts = text.split(":")
+            if len(parts) not in (2, 3):
+                return None
+            try:
+                values = [float(part) for part in parts]
+            except ValueError:
+                return None
+            if any(value < 0 for value in values):
+                return None
+            if len(values) == 2:
+                minutes, secs = values
+                if secs >= 60:
+                    return None
+                return minutes * 60 + secs
+            hours, minutes, secs = values
+            if minutes >= 60 or secs >= 60:
+                return None
+            return hours * 3600 + minutes * 60 + secs
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)([smh])?", text)
+        if match is None:
+            return None
+        value = float(match.group(1))
+        return value * {"s": 1.0, "m": 60.0, "h": 3600.0}.get(match.group(2) or "s", 1.0)
+
+    @classmethod
+    def _parse_music_seek(cls, arg: str):
+        """``seek`` argument to ("absolute"|"relative", seconds), or None."""
+        token = (arg or "").strip().split()[0] if (arg or "").strip() else ""
+        if not token:
+            return None
+        if token[0] in "+-":
+            value = cls._parse_music_duration_token(token[1:])
+            if value is None:
+                return None
+            return "relative", -value if token[0] == "-" else value
+        value = cls._parse_music_duration_token(token)
+        return ("absolute", value) if value is not None else None
+
+    @classmethod
+    def _parse_music_seek_delta(cls, arg: str) -> Optional[float]:
+        """Optional forward/rewind amount in seconds (default 30)."""
+        token = (arg or "").strip().split()[0] if (arg or "").strip() else ""
+        if not token:
+            return 30.0
+        return cls._parse_music_duration_token(token.lstrip("+-"))
 
     @staticmethod
     def _parse_music_position(arg: str) -> Optional[int]:

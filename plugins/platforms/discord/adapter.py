@@ -181,6 +181,11 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
         ("platform.discord.command.music.choice_stop", "stop"),
         ("platform.discord.command.music.choice_queue", "queue"),
         ("platform.discord.command.music.choice_now", "now"),
+        ("platform.discord.command.music.choice_back", "back"),
+        ("platform.discord.command.music.choice_restart", "restart"),
+        ("platform.discord.command.music.choice_seek", "seek"),
+        ("platform.discord.command.music.choice_undo", "undo"),
+        ("platform.discord.command.music.choice_sleep", "sleep"),
         ("platform.discord.command.music.choice_next", "next"),
         ("platform.discord.command.music.choice_loop", "loop"),
         ("platform.discord.command.music.choice_shuffle", "shuffle"),
@@ -3421,6 +3426,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             "music_gain": 0.9,       # YouTube playback loudness (0.0-1.0); /music volume overrides per guild
             "music_duck_gain": 0.15, # music loudness while Hermes speech/TTS plays over it
             "music_announce_enabled": True,  # speak "Now playing ..." on each track change
+            "music_display_enabled": True,   # presence + voice-channel status follow the current track
         }
         try:
             from hermes_cli.config import read_raw_config
@@ -3882,7 +3888,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return {"current": None, "paused": False,
                     "volume": float(cfg.get("music_gain", 0.9)), "queue": [],
                     "loop_mode": "off", "last_skipped": None,
-                    "last_error_code": None}
+                    "last_error_code": None, "position_seconds": 0.0,
+                    "remaining_seconds": None, "queue_remaining_seconds": None,
+                    "sleep_remaining_seconds": None, "sleep_after_track": False}
         snapshot = player.snapshot()
         for track in [snapshot.get("current"), *(snapshot.get("queue") or [])]:
             if track and track.get("requested_by"):
@@ -3916,6 +3924,51 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     def music_clear(self, guild_id: int) -> dict[str, Any]:
         return self._music_player_for(guild_id).clear_queue()
+
+    def music_back(self, guild_id: int) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).back()
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_undo(self, guild_id: int) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).undo_skip()
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_restart(self, guild_id: int) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).restart()
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_seek(self, guild_id: int, position: float) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).seek_to(position)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_seek_by(self, guild_id: int, delta: float) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).seek_by(delta)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_sleep_minutes(self, guild_id: int, minutes: float) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).set_sleep_minutes(minutes)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_sleep_after_track(self, guild_id: int) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).set_sleep_after_track()
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_sleep_off(self, guild_id: int) -> dict[str, Any]:
+        return self._music_player_for(guild_id).clear_sleep_timer()
 
     def _music_requester_name(self, guild_id: int, requested_by: Any) -> Optional[str]:
         """Display name for a track's requester id, from the guild/member cache."""
@@ -4037,6 +4090,103 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     except OSError:
                         pass
 
+    def _music_display_texts(self, guild_id: int) -> tuple[Optional[str], Optional[str]]:
+        """(voice-channel status, presence name) for the now-playing display.
+
+        The channel status is per-guild; presence is bot-global, so when this
+        guild is idle the name falls back to another guild's current track.
+        """
+        snapshot = self.music_status(guild_id)
+        current = snapshot.get("current")
+        status_text: Optional[str] = None
+        presence_name: Optional[str] = None
+        if current:
+            title = str(current.get("title") or "?")
+            prefix = "⏸ " if snapshot.get("paused") else "🎵 "
+            status_text = (prefix + title)[:500]
+            presence_name = title[:128]
+        if presence_name is None:
+            for other_id, player in (getattr(self, "_music_players", {}) or {}).items():
+                if other_id == guild_id:
+                    continue
+                try:
+                    other = player.snapshot().get("current")
+                except Exception:  # health: allow BLE001 -- display lookup is cosmetic
+                    continue
+                if other:
+                    presence_name = str(other.get("title") or "?")[:128]
+                    break
+        return status_text, presence_name
+
+    async def _update_music_now_playing_display(
+            self, guild_id: int, *, _force: bool = False) -> None:
+        """Sync the bot presence ("Listening to …") and the voice channel's
+        status line with the current track. Best-effort: the channel edit
+        needs Manage Channels, presence needs a live client, and channel
+        edits are throttled (30s) with a trailing update so rapid skips
+        can't trip Discord's channel-edit rate limit."""
+        cfg = getattr(self, "_voice_fx_cfg", {}) or {}
+        if not cfg.get("music_display_enabled", True):
+            return
+        status_text, presence_name = self._music_display_texts(guild_id)
+        client = getattr(self, "_client", None)
+        if client is not None and getattr(self, "_music_presence_name", None) != presence_name:
+            try:
+                activity = None
+                if presence_name:
+                    activity = discord.Activity(
+                        type=discord.ActivityType.listening, name=presence_name)
+                await client.change_presence(activity=activity)
+                self._music_presence_name = presence_name
+            except Exception:  # health: allow BLE001 -- presence is cosmetic; playback continues
+                logger.debug("[Discord] music presence update failed", exc_info=True)
+        state = getattr(self, "_music_display_state", None)
+        if state is None:
+            state = self._music_display_state = {}
+        guild_state = state.setdefault(guild_id, {"status": None, "edited_at": 0.0})
+        if guild_state.get("status") == status_text:
+            return
+        now = time.monotonic()
+        if status_text is not None and not _force and now - guild_state.get("edited_at", 0.0) < 30:
+            self._schedule_music_display_update(guild_id, 30 - (now - guild_state.get("edited_at", 0.0)))
+            return
+        await self._apply_music_vc_status(guild_id, guild_state, status_text)
+
+    async def _apply_music_vc_status(self, guild_id: int, guild_state: dict,
+                                     status_text: Optional[str]) -> None:
+        vc = (getattr(self, "_voice_clients", {}) or {}).get(guild_id)
+        channel = getattr(vc, "channel", None) if vc is not None else None
+        edit = getattr(channel, "edit", None)
+        if not callable(edit):
+            return
+        try:
+            await edit(status=status_text)
+            guild_state["status"] = status_text
+            guild_state["edited_at"] = time.monotonic()
+        except Exception:  # health: allow BLE001 -- needs Manage Channels; cosmetic only
+            logger.debug("[Discord] music voice-channel status update failed", exc_info=True)
+
+    def _schedule_music_display_update(self, guild_id: int, delay: float) -> None:
+        tasks = getattr(self, "_music_display_tasks", None)
+        if tasks is None:
+            tasks = self._music_display_tasks = {}
+        previous = tasks.get(guild_id)
+        if previous is not None and not previous.done():
+            previous.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        tasks[guild_id] = loop.create_task(
+            self._delayed_music_display_update(guild_id, delay))
+
+    async def _delayed_music_display_update(self, guild_id: int, delay: float) -> None:
+        try:
+            await asyncio.sleep(max(0.0, delay))
+        except asyncio.CancelledError:
+            return
+        await self._update_music_now_playing_display(guild_id, _force=True)
+
     def _on_music_state_change(self, guild_id: int, event: str = "", track=None,
                                error_code: Optional[str] = None) -> None:
         """MusicPlayer hook: schedule a panel refresh (and a skipped-track
@@ -4062,6 +4212,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 await refresh(guild_id)
             except Exception:  # health: allow BLE001 -- panel refresh is cosmetic
                 logger.debug("[Discord] music panel auto-refresh failed", exc_info=True)
+        try:
+            await self._update_music_now_playing_display(guild_id)
+        except Exception:  # health: allow BLE001 -- now-playing display is cosmetic
+            logger.debug("[Discord] music now-playing display update failed", exc_info=True)
         if event == "track_started" and track:
             try:
                 await self._announce_music_track(guild_id, track)

@@ -11,6 +11,7 @@ import json
 import os
 import struct
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -306,7 +307,9 @@ class TestMusicPlayer:
         assert result["cleared"] == 1
         assert player.snapshot() == {"current": None, "paused": False, "volume": player.volume,
                                      "queue": [], "loop_mode": "off", "last_skipped": None,
-                                     "last_error_code": None}
+                                     "last_error_code": None, "position_seconds": 0.0,
+                                     "remaining_seconds": None, "queue_remaining_seconds": 0.0,
+                                     "sleep_remaining_seconds": None, "sleep_after_track": False}
 
     @pytest.mark.asyncio
     async def test_enqueue_rejects_non_youtube(self, fake_player_env):
@@ -320,7 +323,12 @@ class TestMusicPlayer:
         assert mp.LOUDNORM_FILTER in argv
         assert "loudnorm" in mp.LOUDNORM_FILTER
         assert argv[argv.index("-af") + 1] == mp.LOUDNORM_FILTER
+        assert "-ss" not in argv
         assert argv[-1] == "pipe:1"
+        seek_argv = mp.build_ffmpeg_argv(
+            "ffmpeg", "https://stream.example/x", start_offset=95.5)
+        assert seek_argv[seek_argv.index("-i") - 2] == "-ss"
+        assert seek_argv[seek_argv.index("-i") - 1] == "95.500"
 
     @pytest.mark.asyncio
     async def test_loop_track_replays_then_skip_advances(self, fake_player_env):
@@ -461,6 +469,121 @@ class TestMusicPlayer:
         await player.stop()
 
 
+    @pytest.mark.asyncio
+    async def test_seek_and_restart_restart_producer_at_offset(self, fake_player_env):
+        player, adapter = fake_player_env
+        mixer = adapter._voice_mixers[111]
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await player.enqueue("https://www.youtube.com/watch?v=bbb")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        snap = player.snapshot()
+        assert 0.0 <= snap["position_seconds"] < 5
+        assert snap["remaining_seconds"] is not None and 180 < snap["remaining_seconds"] <= 187
+        assert snap["queue_remaining_seconds"] is not None
+        assert 360 < snap["queue_remaining_seconds"] <= 374
+
+        sought = player.seek_by(10)
+        assert sought["ok"] is True and 10.0 <= sought["position_seconds"] < 11.0
+        await _pump_until(lambda: len(_FakeProc.instances) >= 2, mixer, "seek segment starts")
+        argv = _FakeProc.instances[-1].argv
+        assert "-ss" in argv and 10.0 <= float(argv[argv.index("-ss") + 1]) < 11.0
+        assert player.current is not None and player.current.title == "Song aaa"
+
+        restarted = player.restart()
+        assert restarted["restarted"] is True and restarted["position_seconds"] == 0.0
+        await _pump_until(lambda: len(_FakeProc.instances) >= 3, mixer, "restart segment starts")
+        assert "-ss" not in _FakeProc.instances[-1].argv
+
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            player.seek_to(-1)
+        assert exc.value.code == "bad_seek"
+        await player.stop()
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            player.seek_by(10)
+        assert exc.value.code == "nothing_playing"
+
+    @pytest.mark.asyncio
+    async def test_back_undo_skip_and_history(self, fake_player_env):
+        player, adapter = fake_player_env
+        mixer = adapter._voice_mixers[111]
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await player.enqueue("https://www.youtube.com/watch?v=bbb")
+        await player.enqueue("https://www.youtube.com/watch?v=ccc")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        await player.skip()
+        await async_wait_until(lambda: player.current and player.current.title == "Song bbb",
+                               what="second track after skip")
+        undone = player.undo_skip()
+        assert undone["title"] == "Song aaa"
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="undo returns to skipped track")
+        assert [t["title"] for t in player.snapshot()["queue"]] == ["Song bbb", "Song ccc"]
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            player.undo_skip()
+        assert exc.value.code == "nothing_to_undo"
+
+        # Natural end records history; back from ccc returns to bbb.
+        await _pump_until(lambda: player.current and player.current.title == "Song bbb",
+                          mixer, "natural advance to bbb after undo")
+        await player.skip()
+        await async_wait_until(lambda: player.current and player.current.title == "Song ccc",
+                               what="third track after skip")
+        assert player.back()["title"] == "Song bbb"
+        await async_wait_until(lambda: player.current and player.current.title == "Song bbb",
+                               what="back returns to previous track")
+        assert [t["title"] for t in player.snapshot()["queue"]] == ["Song ccc"]
+        await player.stop()
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            player.back()
+        assert exc.value.code == "no_previous"
+
+    @pytest.mark.asyncio
+    async def test_back_without_history_restarts(self, fake_player_env):
+        player, _adapter = fake_player_env
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="track started")
+        result = player.back()
+        assert result["restarted"] is True and result["title"] == "Song aaa"
+        await player.stop()
+
+    @pytest.mark.asyncio
+    async def test_sleep_after_track_and_minutes_timer(self, fake_player_env):
+        player, adapter = fake_player_env
+        mixer = adapter._voice_mixers[111]
+        await player.enqueue("https://www.youtube.com/watch?v=aaa")
+        await player.enqueue("https://www.youtube.com/watch?v=bbb")
+        await async_wait_until(lambda: player.current and player.current.title == "Song aaa",
+                               what="first track started")
+        assert player.set_sleep_minutes(30)["sleep_remaining_seconds"] == 1800.0
+        snap = player.snapshot()
+        assert snap["sleep_remaining_seconds"] is not None
+        assert 1790 < snap["sleep_remaining_seconds"] <= 1800
+        assert snap["sleep_after_track"] is False
+        assert player.clear_sleep_timer()["sleep_remaining_seconds"] is None
+        assert player.snapshot()["sleep_remaining_seconds"] is None
+
+        player.set_sleep_after_track()
+        assert player.snapshot()["sleep_after_track"] is True
+        await _pump_until(lambda: player.current is None and not player.snapshot()["queue"],
+                          mixer, "sleep after track stops instead of advancing")
+        assert not mixer.music_active
+        assert player.snapshot()["sleep_after_track"] is False
+
+        await player.enqueue("https://www.youtube.com/watch?v=ccc")
+        await async_wait_until(lambda: player.current and player.current.title == "Song ccc",
+                               what="track for minutes timer")
+        player.set_sleep_minutes(0.005)  # 0.3s
+        await async_wait_until(lambda: player.current is None and not player.snapshot()["queue"],
+                               what="minutes sleep timer stops playback")
+        assert not mixer.music_active
+        with pytest.raises(mp.MusicPlaybackError) as exc:
+            player.set_sleep_minutes(0)
+        assert exc.value.code == "bad_sleep"
+
+
 # =====================================================================
 # Gateway /music handler
 # =====================================================================
@@ -549,6 +672,9 @@ def _make_music_adapter():
         "current": {"title": "Song A", "url": "https://www.youtube.com/watch?v=a",
                     "duration": 187, "requested_by_name": "Alice"},
         "paused": False, "volume": 0.9, "loop_mode": "track", "last_skipped": None,
+        "position_seconds": 12.0, "remaining_seconds": 175.0,
+        "queue_remaining_seconds": 240.0, "sleep_remaining_seconds": None,
+        "sleep_after_track": False,
         "queue": [{"title": "Song B", "url": "https://www.youtube.com/watch?v=b",
                    "duration": 65, "requested_by_name": "Bob"}]})
     adapter.music_set_volume = MagicMock(return_value={"ok": True, "volume": 0.5})
@@ -558,6 +684,21 @@ def _make_music_adapter():
     adapter.music_clear = MagicMock(return_value={"ok": True, "cleared": 2})
     adapter.music_move = MagicMock(return_value={
         "ok": True, "title": "Song B", "from_position": 2, "to_position": 1})
+    adapter.music_back = MagicMock(return_value={
+        "ok": True, "title": "Song A", "restarted": False})
+    adapter.music_undo = MagicMock(return_value={"ok": True, "title": "Song A"})
+    adapter.music_restart = MagicMock(return_value={
+        "ok": True, "title": "Song A", "restarted": True})
+    adapter.music_seek = MagicMock(return_value={
+        "ok": True, "title": "Song A", "position_seconds": 95.0})
+    adapter.music_seek_by = MagicMock(return_value={
+        "ok": True, "title": "Song A", "position_seconds": 22.0})
+    adapter.music_sleep_minutes = MagicMock(return_value={
+        "ok": True, "sleep_remaining_seconds": 1800.0, "sleep_after_track": False})
+    adapter.music_sleep_after_track = MagicMock(return_value={
+        "ok": True, "sleep_remaining_seconds": None, "sleep_after_track": True})
+    adapter.music_sleep_off = MagicMock(return_value={
+        "ok": True, "sleep_remaining_seconds": None, "sleep_after_track": False})
     adapter.search_music = AsyncMock(return_value={"ok": True, "results": [
         {"title": "Top Hit", "url": "https://www.youtube.com/watch?v=top",
          "duration": 200, "requested_by": None},
@@ -705,6 +846,47 @@ class TestMusicCommand:
         assert "No matches" in result
 
     @pytest.mark.asyncio
+    async def test_control_improvements(self, runner):
+        adapter = _make_music_adapter()
+        self._wire(runner, _make_music_event("/music back"), adapter)
+
+        async def cmd(text):
+            return await runner._handle_music_command(_make_music_event(text))
+
+        assert "Song A" in await cmd("/music back")
+        assert adapter.music_back.call_args.args == (111,)
+        assert "Restarted" in await cmd("/music restart")
+        adapter.music_restart.assert_called_once_with(111)
+
+        seeked = await cmd("/music seek 1:35")
+        assert adapter.music_seek.call_args.args == (111, 95.0)
+        assert "1:35" in seeked
+        await cmd("/music seek +10")
+        assert adapter.music_seek_by.call_args.args == (111, 10.0)
+        await cmd("/music seek -10")
+        assert adapter.music_seek_by.call_args.args == (111, -10.0)
+        await cmd("/music forward")
+        assert adapter.music_seek_by.call_args.args == (111, 30.0)
+        await cmd("/music rewind 15")
+        assert adapter.music_seek_by.call_args.args == (111, -15.0)
+        assert "seek 1:30" in await cmd("/music seek bogus")
+
+        assert "Song A" in await cmd("/music undo")
+        adapter.music_undo.assert_called_once_with(111)
+
+        assert "30:00" in await cmd("/music sleep 30")
+        assert adapter.music_sleep_minutes.call_args.args == (111, 30.0)
+        assert "after the current track" in await cmd("/music sleep track")
+        adapter.music_sleep_after_track.assert_called_once_with(111)
+        assert "off" in await cmd("/music sleep off")
+        adapter.music_sleep_off.assert_called_once_with(111)
+        assert "Sleep timer is off" in await cmd("/music sleep")
+
+        now_text = await cmd("/music now")
+        assert "0:12 / 3:07" in now_text and "2:55 left" in now_text
+        assert "Queue finishes in ~4:00" in now_text
+
+    @pytest.mark.asyncio
     async def test_error_code_mapping(self, runner):
         adapter = _make_music_adapter()
         adapter.play_music_youtube = AsyncMock(
@@ -791,6 +973,9 @@ def _make_panel_adapter(allowed=True):
         "current": {"title": "Song A", "url": "https://www.youtube.com/watch?v=a", "duration": 187,
                     "requested_by_name": "Alice"},
         "paused": False, "volume": 0.9, "loop_mode": "off", "last_skipped": None,
+        "position_seconds": 65.0, "remaining_seconds": 122.0,
+        "queue_remaining_seconds": 187.0, "sleep_remaining_seconds": None,
+        "sleep_after_track": False,
         "queue": [{"title": "Song B", "url": "https://www.youtube.com/watch?v=b", "duration": 65,
                    "requested_by_name": "Bob"}]}
     adapter.music_skip = AsyncMock(return_value={"ok": True, "title": "Song A"})
@@ -801,6 +986,19 @@ def _make_panel_adapter(allowed=True):
     adapter.music_loop = MagicMock(return_value={"ok": True, "loop_mode": "track"})
     adapter.music_shuffle = MagicMock(return_value={"ok": True, "count": 2})
     adapter.music_clear = MagicMock(return_value={"ok": True, "cleared": 2})
+    adapter.music_back = MagicMock(return_value={
+        "ok": True, "title": "Song A", "restarted": False})
+    adapter.music_restart = MagicMock(return_value={
+        "ok": True, "title": "Song A", "restarted": True})
+    adapter.music_undo = MagicMock(return_value={"ok": True, "title": "Song A"})
+    adapter.music_seek_by = MagicMock(return_value={
+        "ok": True, "title": "Song A", "position_seconds": 75.0})
+    adapter.music_sleep_minutes = MagicMock(return_value={
+        "ok": True, "sleep_remaining_seconds": 1800.0, "sleep_after_track": False})
+    adapter.music_sleep_after_track = MagicMock(return_value={
+        "ok": True, "sleep_remaining_seconds": None, "sleep_after_track": True})
+    adapter.music_sleep_off = MagicMock(return_value={
+        "ok": True, "sleep_remaining_seconds": None, "sleep_after_track": False})
     adapter.leave_voice_channel = AsyncMock()
     adapter.play_music_for_user = AsyncMock(return_value={
         "ok": True, "status": "playing", "added": 1, "title": "Song A", "position": 0})
@@ -927,6 +1125,36 @@ class TestMusicPanel:
         assert "Song B" in embed.description
         assert "requested by Alice" in embed.description
         assert "requested by Bob" in embed.description
+        assert "1:05 / 3:07" in embed.description and "2:02 left" in embed.description
+        assert "Queue finishes in ~3:07" in embed.description
+
+    @pytest.mark.asyncio
+    async def test_control_buttons(self, panel_mod):
+        adapter = _make_panel_adapter()
+        view = panel_mod.build_music_panel_view(adapter)
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:back").callback(interaction)
+        adapter.music_back.assert_called_once_with(111)
+        assert "Song A" in interaction.response.send_message.await_args.args[0]
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:seek_fwd10").callback(interaction)
+        assert adapter.music_seek_by.call_args.args == (111, 10.0)
+        assert "1:15" in interaction.response.send_message.await_args.args[0]
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:seek_back10").callback(interaction)
+        assert adapter.music_seek_by.call_args.args == (111, -10.0)
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:undo").callback(interaction)
+        adapter.music_undo.assert_called_once_with(111)
+
+        interaction = _make_panel_interaction()
+        await _panel_child(view, "music_panel:restart").callback(interaction)
+        adapter.music_restart.assert_called_once_with(111)
+
 
     @pytest.mark.asyncio
     async def test_loop_shuffle_clear_buttons(self, panel_mod):
@@ -1113,3 +1341,74 @@ class TestMusicAnnounce:
         adapter2 = self._make_announce_adapter(mixer2, speech_active=True)
         assert await adapter2._announce_music_track(111, track) is False
         mixer2.play_speech.assert_not_called()
+
+
+class TestMusicNowPlayingDisplay:
+    def _make_display_adapter(self):
+        base = TestMusicAdapterTier1()
+        state = {"title": "Song A", "paused": False}
+
+        def _snapshot():
+            current = None
+            if state["title"] is not None:
+                current = {"title": state["title"],
+                           "url": "https://www.youtube.com/watch?v=a",
+                           "duration": 187, "requested_by": None}
+            return {"current": current, "paused": state["paused"], "volume": 0.9,
+                    "loop_mode": "off", "last_skipped": None, "queue": [],
+                    "last_error_code": None, "position_seconds": 0.0,
+                    "remaining_seconds": 187.0, "queue_remaining_seconds": 187.0,
+                    "sleep_remaining_seconds": None, "sleep_after_track": False}
+
+        player = SimpleNamespace(snapshot=_snapshot)
+        adapter = base._make_adapter(player, members=[])
+        adapter._client = MagicMock()
+        adapter._client.change_presence = AsyncMock()
+        channel = SimpleNamespace(edit=AsyncMock())
+        adapter._voice_clients = {111: SimpleNamespace(channel=channel)}
+        adapter._voice_fx_cfg = {}
+        adapter._music_display_state = {}
+        adapter._music_display_tasks = {}
+        return adapter, channel, state
+
+    @pytest.mark.asyncio
+    async def test_presence_and_channel_status_follow_track(self):
+        adapter, channel, state = self._make_display_adapter()
+        await adapter._update_music_now_playing_display(111)
+        channel.edit.assert_awaited_once_with(status="🎵 Song A")
+        assert adapter._client.change_presence.await_args.kwargs["activity"] is not None
+        assert adapter._music_presence_name == "Song A"
+
+        # Unchanged state is deduped — no second channel edit.
+        await adapter._update_music_now_playing_display(111)
+        assert channel.edit.await_count == 1
+
+        # Paused shows the pause marker (age the throttle window first).
+        adapter._music_display_state[111]["edited_at"] = time.monotonic() - 60
+        state["paused"] = True
+        await adapter._update_music_now_playing_display(111)
+        channel.edit.assert_awaited_with(status="⏸ Song A")
+
+        # A rapid title change inside the throttle window is deferred, not sent.
+        adapter._music_display_state[111]["edited_at"] = time.monotonic()
+        state["title"] = "Song B"
+        state["paused"] = False
+        await adapter._update_music_now_playing_display(111)
+        assert channel.edit.await_count == 2
+        assert adapter._music_display_tasks.get(111) is not None
+        for task in adapter._music_display_tasks.values():
+            task.cancel()
+
+        # Idle clears both surfaces.
+        state["title"] = None
+        await adapter._update_music_now_playing_display(111, _force=True)
+        channel.edit.assert_awaited_with(status=None)
+        assert adapter._client.change_presence.await_args.kwargs["activity"] is None
+
+    @pytest.mark.asyncio
+    async def test_display_disabled_by_config(self):
+        adapter, channel, _state = self._make_display_adapter()
+        adapter._voice_fx_cfg = {"music_display_enabled": False}
+        await adapter._update_music_now_playing_display(111)
+        channel.edit.assert_not_awaited()
+        adapter._client.change_presence.assert_not_awaited()

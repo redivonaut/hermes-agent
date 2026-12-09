@@ -246,13 +246,19 @@ def _ffmpeg_executable() -> str:
     return resolve_ffmpeg_executable()
 
 
-def build_ffmpeg_argv(ffmpeg: str, stream_url: str) -> list[str]:
+def build_ffmpeg_argv(ffmpeg: str, stream_url: str, *,
+                      start_offset: float = 0.0) -> list[str]:
     """Producer argv: decode ``stream_url`` to 48 kHz stereo PCM on stdout,
-    loudness-normalized so quiet and mastered-loud uploads sit at one level."""
-    return [ffmpeg, "-loglevel", "error",
-            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-            "-i", stream_url, "-vn", "-af", LOUDNORM_FILTER,
-            "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"]
+    loudness-normalized so quiet and mastered-loud uploads sit at one level.
+    ``start_offset`` (seconds) fast-seeks before input — the seek mechanism:
+    the supervisor restarts the producer at the target position."""
+    argv = [ffmpeg, "-loglevel", "error",
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+    if start_offset and float(start_offset) > 0:
+        argv += ["-ss", f"{float(start_offset):.3f}"]
+    argv += ["-i", stream_url, "-vn", "-af", LOUDNORM_FILTER,
+             "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"]
+    return argv
 
 
 class MusicPlayer:
@@ -275,6 +281,18 @@ class MusicPlayer:
         self._last_error_code: Optional[str] = None
         self.loop_mode = "off"
         self._last_skipped: Optional[dict[str, Any]] = None
+        # Control-improvements state (Tier 3): playback history for
+        # back/undo-skip, the position clock (base position + when that base
+        # was set; frozen while paused), pending seek/back requests the
+        # supervisor loop consumes, and the sleep timer.
+        self._history: list[Track] = []
+        self._last_user_skipped: Optional[Track] = None
+        self._back_requested = False
+        self._seek_target: Optional[float] = None
+        self._position_base = 0.0
+        self._position_since: Optional[float] = None
+        self._sleep_deadline: Optional[float] = None
+        self._sleep_after_track = False
         self._state_path = Path(state_path) if state_path else None
         if self._state_path is not None:
             self._load_state()
@@ -387,6 +405,7 @@ class MusicPlayer:
             if was_idle:
                 self._stop_requested = False
                 self._last_skipped = None
+                self._last_user_skipped = None
                 self._supervisor = asyncio.ensure_future(self._run())
         self._notify_state_change("queue_changed", tracks[0])
         # "playing" only when this enqueue is what the supervisor pops first:
@@ -419,6 +438,9 @@ class MusicPlayer:
         mixer = self._mixer()
         if mixer is None:
             raise MusicPlaybackError("no_mixer")
+        # Freeze the position clock so progress/elapsed don't run while paused.
+        self._position_base = self._position_now()
+        self._position_since = None
         self.paused = True
         mixer.set_music_paused(True)
         self._notify_state_change("paused", self.current)
@@ -442,9 +464,176 @@ class MusicPlayer:
         if mixer is None:
             raise MusicPlaybackError("no_mixer")
         self.paused = False
+        self._position_since = time.monotonic()
         mixer.set_music_paused(False)
         self._notify_state_change("resumed", self.current)
         return {"ok": True, "title": self.current.title}
+
+    # -- position / seek -----------------------------------------------------
+
+    def _position_now(self, now: Optional[float] = None) -> float:
+        """Playback position of the current track in seconds (0 when idle).
+
+        The base is frozen on pause, so wall-clock time spent paused (or a
+        producer buffered ahead of the mixer) doesn't inflate progress.
+        """
+        if self.current is None:
+            return 0.0
+        pos = self._position_base
+        if self._position_since is not None and not self.paused:
+            pos += (time.monotonic() if now is None else now) - self._position_since
+        if pos < 0:
+            pos = 0.0
+        if self.current.duration is not None:
+            pos = min(pos, float(self.current.duration))
+        return float(pos)
+
+    @staticmethod
+    def _valid_seconds(value: Any) -> Optional[float]:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number != number or number in (float("inf"), float("-inf")):
+            return None
+        return number
+
+    def seek_to(self, position: float) -> dict[str, Any]:
+        """Jump to an absolute position: the supervisor restarts the ffmpeg
+        producer with ``-ss`` at the target (clamped to the track)."""
+        if self.current is None:
+            raise MusicPlaybackError("nothing_playing")
+        target = self._valid_seconds(position)
+        if target is None or target < 0:
+            raise MusicPlaybackError("bad_seek")
+        if self.current.duration is not None:
+            target = min(target, float(self.current.duration))
+        self._seek_target = target
+        self._position_base = target
+        self._position_since = None if self.paused else time.monotonic()
+        self._signal_advance()
+        self._terminate_proc()
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "title": self.current.title, "position_seconds": target}
+
+    def seek_by(self, delta: float) -> dict[str, Any]:
+        """Seek relative to the current position (clamped at both ends)."""
+        if self.current is None:
+            raise MusicPlaybackError("nothing_playing")
+        change = self._valid_seconds(delta)
+        if change is None:
+            raise MusicPlaybackError("bad_seek")
+        return self.seek_to(max(0.0, self._position_now() + change))
+
+    def restart(self) -> dict[str, Any]:
+        """Restart the current track from the beginning."""
+        result = self.seek_to(0.0)
+        result["restarted"] = True
+        return result
+
+    # -- history: back / undo skip ------------------------------------------
+
+    def _record_history(self, track: Track) -> None:
+        self._history.append(track)
+        del self._history[:-20]
+
+    def _start_from_idle(self) -> bool:
+        """Start the supervisor on a non-empty queue when it isn't running."""
+        if not self._queue or (self._supervisor is not None and not self._supervisor.done()):
+            return False
+        if self._mixer() is None:
+            return False
+        self._stop_requested = False
+        self._supervisor = asyncio.ensure_future(self._run())
+        return True
+
+    def back(self) -> dict[str, Any]:
+        """Play the previous track: the current one goes back to the queue
+        head (so skipping forward again returns to it). With no history,
+        restart the current track instead."""
+        if self._history:
+            target = self._history.pop()
+            self._last_user_skipped = None
+            if self.current is not None:
+                # Target ahead of the interrupted current track: the
+                # supervisor pops the target next, current resumes after it.
+                self._queue.appendleft(self.current)
+                self._queue.appendleft(target)
+                self._back_requested = True
+                self._signal_advance()
+                self._terminate_proc()
+                self._notify_state_change("queue_changed", target)
+                return {"ok": True, "title": target.title, "restarted": False}
+            self._queue.appendleft(target)
+            if not self._start_from_idle():
+                raise MusicPlaybackError("no_mixer")
+            self._notify_state_change("queue_changed", target)
+            return {"ok": True, "title": target.title, "restarted": False}
+        if self.current is not None:
+            return self.restart()
+        raise MusicPlaybackError("no_previous")
+
+    def undo_skip(self) -> dict[str, Any]:
+        """Undo the most recent user skip while its replacement is still the
+        current track: the skipped track plays again and the replacement
+        returns to the head of the queue."""
+        target = self._last_user_skipped
+        if target is None or not self._history or self._history[-1] != target:
+            raise MusicPlaybackError("nothing_to_undo")
+        self._history.pop()
+        self._last_user_skipped = None
+        if self.current is not None:
+            self._queue.appendleft(self.current)
+            self._queue.appendleft(target)
+            self._back_requested = True
+            self._signal_advance()
+            self._terminate_proc()
+            self._notify_state_change("queue_changed", target)
+            return {"ok": True, "title": target.title}
+        self._queue.appendleft(target)
+        if not self._start_from_idle():
+            raise MusicPlaybackError("no_mixer")
+        self._notify_state_change("queue_changed", target)
+        return {"ok": True, "title": target.title}
+
+    # -- sleep timer ----------------------------------------------------------
+
+    def _clear_sleep(self) -> None:
+        self._sleep_deadline = None
+        self._sleep_after_track = False
+
+    def _sleep_due(self) -> bool:
+        return (self._sleep_deadline is not None
+                and time.monotonic() >= self._sleep_deadline)
+
+    def _require_playback_for_sleep(self) -> None:
+        if self.current is None and not self._queue:
+            raise MusicPlaybackError("nothing_playing")
+
+    def set_sleep_minutes(self, minutes: float) -> dict[str, Any]:
+        """Stop playback (and clear the queue) after ``minutes`` minutes."""
+        value = self._valid_seconds(minutes)
+        if value is None or value <= 0 or value > 480:
+            raise MusicPlaybackError("bad_sleep")
+        self._require_playback_for_sleep()
+        self._sleep_deadline = time.monotonic() + value * 60.0
+        self._sleep_after_track = False
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "sleep_remaining_seconds": value * 60.0,
+                "sleep_after_track": False}
+
+    def set_sleep_after_track(self) -> dict[str, Any]:
+        """Stop instead of advancing when the current track ends."""
+        self._require_playback_for_sleep()
+        self._sleep_deadline = None
+        self._sleep_after_track = True
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "sleep_remaining_seconds": None, "sleep_after_track": True}
+
+    def clear_sleep_timer(self) -> dict[str, Any]:
+        self._clear_sleep()
+        self._notify_state_change("queue_changed", self.current)
+        return {"ok": True, "sleep_remaining_seconds": None, "sleep_after_track": False}
 
     async def stop(self) -> dict[str, Any]:
         async with self._lock:
@@ -453,6 +642,13 @@ class MusicPlayer:
             self._stop_requested = True
             self._skip_requested = True
             self._last_skipped = None
+            self._last_user_skipped = None
+            self._history.clear()
+            self._back_requested = False
+            self._seek_target = None
+            self._clear_sleep()
+            self._position_base = 0.0
+            self._position_since = None
         self._signal_advance()
         self._terminate_proc()
         task = self._supervisor
@@ -546,12 +742,33 @@ class MusicPlayer:
         return {"ok": True, "cleared": cleared}
 
     def snapshot(self) -> dict[str, Any]:
+        position = self._position_now()
+        remaining: Optional[float] = None
+        if self.current is not None and self.current.duration is not None:
+            remaining = max(0.0, float(self.current.duration) - position)
+        # Queue ETA is only meaningful when every remaining duration is known.
+        queue_remaining: Optional[float] = remaining
+        if queue_remaining is not None or self.current is None:
+            durations = [t.duration for t in self._queue]
+            if all(d is not None for d in durations):
+                queue_remaining = (queue_remaining or 0.0) + sum(
+                    float(d) for d in durations if d is not None)
+            else:
+                queue_remaining = None
+        sleep_remaining: Optional[float] = None
+        if self._sleep_deadline is not None:
+            sleep_remaining = max(0.0, self._sleep_deadline - time.monotonic())
         return {"current": self.current.to_dict() if self.current else None,
                 "paused": self.paused, "volume": self.volume,
                 "queue": [t.to_dict() for t in self._queue],
                 "loop_mode": self.loop_mode,
                 "last_skipped": dict(self._last_skipped) if self._last_skipped else None,
-                "last_error_code": self._last_error_code}
+                "last_error_code": self._last_error_code,
+                "position_seconds": position,
+                "remaining_seconds": remaining,
+                "queue_remaining_seconds": queue_remaining,
+                "sleep_remaining_seconds": sleep_remaining,
+                "sleep_after_track": self._sleep_after_track}
 
     # -- supervisor ---------------------------------------------------------
 
@@ -585,18 +802,44 @@ class MusicPlayer:
                         break
                     self.current = self._queue.popleft()
                     self._skip_requested = False
+                    self._back_requested = False
+                    self._seek_target = None
+                    self._position_base = 0.0
+                    self._position_since = None
                     self._advance = asyncio.Event()
                 track = self.current
                 outcome = await self._play_current()
                 async with self._lock:
-                    # Loop only on a natural end: skips and load failures always
-                    # advance, whatever the loop mode.
-                    if (outcome == "ended" and track is not None
-                            and not self._stop_requested and not self._skip_requested):
-                        if self.loop_mode == "track":
-                            self._queue.appendleft(track)
-                        elif self.loop_mode == "queue":
-                            self._queue.append(track)
+                    if outcome == "sleep":
+                        # Sleep timer fired: drop everything and stop here.
+                        self._queue.clear()
+                        self._clear_sleep()
+                        self._stop_requested = True
+                    elif outcome == "ended" and track is not None \
+                            and not self._stop_requested and not self._skip_requested:
+                        # Loop only on a natural end: skips and load failures
+                        # always advance, whatever the loop mode.
+                        if self._sleep_after_track:
+                            self._queue.clear()
+                            self._clear_sleep()
+                            self._stop_requested = True
+                        else:
+                            if self.loop_mode == "track":
+                                self._queue.appendleft(track)
+                            elif self.loop_mode == "queue":
+                                self._queue.append(track)
+                                self._record_history(track)
+                            else:
+                                self._record_history(track)
+                            # A natural end closes the undo-skip window.
+                            self._last_user_skipped = None
+                    elif outcome == "skipped" and track is not None \
+                            and self._skip_requested and not self._back_requested \
+                            and not self._stop_requested:
+                        self._record_history(track)
+                        self._last_user_skipped = track
+                    # "back": the current track is already back at the queue
+                    # head and the history target is next — nothing to record.
                     self.current = None
                 if outcome == "error":
                     self._notify_state_change(
@@ -615,63 +858,92 @@ class MusicPlayer:
             self._proc = None
             self._advance = None
             self._supervisor = None
+            self._seek_target = None
+            self._position_base = 0.0
+            self._position_since = None
+            # The sleep timer only governs live playback; a drained queue
+            # (or a stop) leaves nothing for it to stop.
+            self._clear_sleep()
             if not self._queue:
                 self.paused = False
             if not cancelled:
                 self._notify_state_change("queue_changed", None)
 
     async def _play_current(self) -> str:
-        """Play ``self.current``; return "ended", "skipped", or "error"."""
+        """Play ``self.current``; return "ended", "skipped", "back", "sleep",
+        or "error". Runs as producer segments: a seek/restart request ends
+        the current segment and starts a fresh producer at the new offset
+        without leaving the track."""
         track = self.current
         assert track is not None
-        try:
-            stream_url = await asyncio.to_thread(resolve_stream_url, track.url)
-        except MusicPlaybackError as e:
-            self._record_skipped(track, e.code)
-            return "error"
-        mixer = self._mixer()
-        if mixer is None:
-            self._record_skipped(track, "no_mixer")
-            return "error"
-        try:
-            ffmpeg = _ffmpeg_executable()
-            proc = await asyncio.to_thread(
-                subprocess.Popen,
-                build_ffmpeg_argv(ffmpeg, stream_url),
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            )
-        except (OSError, MusicPlaybackError) as e:
-            logger.debug("music ffmpeg start failed (guild=%s): %s", self.guild_id, type(e).__name__)
-            self._record_skipped(track, "ffmpeg_missing")
-            return "error"
-        assert proc.stdout is not None
-        self._proc = proc
-        self._last_error_code = None
-        mixer.set_music(proc.stdout)
-        mixer.set_music_gain(self.volume)
-        mixer.set_music_paused(self.paused)
-        self._adapter_hook("_cancel_voice_timeout")
-        self._notify_state_change("track_started", track)
-        last_reset = time.monotonic()
-        outcome = "ended"
-        try:
-            advance = self._advance
-            while advance is None or not advance.is_set():
-                if not mixer.music_active:
-                    break
-                now = time.monotonic()
-                if now - last_reset > 60:
-                    self._adapter_hook("_reset_voice_timeout")
-                    last_reset = now
-                await asyncio.sleep(0.25)
-            if self._skip_requested or (advance is not None and advance.is_set()):
-                outcome = "skipped"
-        finally:
-            mixer.clear_music()
-            await self._wait_proc(proc)
-            if self._proc is proc:
-                self._proc = None
-        return outcome
+        offset = self._position_base or 0.0
+        first_segment = True
+        while True:
+            try:
+                stream_url = await asyncio.to_thread(resolve_stream_url, track.url)
+            except MusicPlaybackError as e:
+                self._record_skipped(track, e.code)
+                return "error"
+            mixer = self._mixer()
+            if mixer is None:
+                self._record_skipped(track, "no_mixer")
+                return "error"
+            try:
+                ffmpeg = _ffmpeg_executable()
+                proc = await asyncio.to_thread(
+                    subprocess.Popen,
+                    build_ffmpeg_argv(ffmpeg, stream_url, start_offset=offset),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+            except (OSError, MusicPlaybackError) as e:
+                logger.debug("music ffmpeg start failed (guild=%s): %s", self.guild_id, type(e).__name__)
+                self._record_skipped(track, "ffmpeg_missing")
+                return "error"
+            assert proc.stdout is not None
+            self._proc = proc
+            self._last_error_code = None
+            mixer.set_music(proc.stdout)
+            mixer.set_music_gain(self.volume)
+            mixer.set_music_paused(self.paused)
+            self._position_base = offset
+            self._position_since = None if self.paused else time.monotonic()
+            self._adapter_hook("_cancel_voice_timeout")
+            if first_segment:
+                self._notify_state_change("track_started", track)
+                first_segment = False
+            last_reset = time.monotonic()
+            outcome = "ended"
+            try:
+                advance = self._advance
+                while advance is None or not advance.is_set():
+                    if self._sleep_due():
+                        outcome = "sleep"
+                        break
+                    if not mixer.music_active:
+                        break
+                    now = time.monotonic()
+                    if now - last_reset > 60:
+                        self._adapter_hook("_reset_voice_timeout")
+                        last_reset = now
+                    await asyncio.sleep(0.25)
+                if outcome != "sleep":
+                    if self._seek_target is not None:
+                        outcome = "seek"
+                    elif self._back_requested:
+                        outcome = "back"
+                    elif self._skip_requested or (advance is not None and advance.is_set()):
+                        outcome = "skipped"
+            finally:
+                mixer.clear_music()
+                await self._wait_proc(proc)
+                if self._proc is proc:
+                    self._proc = None
+            if outcome != "seek":
+                return outcome
+            offset = self._seek_target or 0.0
+            self._seek_target = None
+            if self._advance is not None:
+                self._advance.clear()
 
     @staticmethod
     async def _wait_proc(proc: subprocess.Popen) -> None:
