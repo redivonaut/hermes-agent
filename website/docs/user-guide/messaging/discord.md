@@ -861,6 +861,8 @@ discord:
     ambient_gain: 0.18     # idle bed loudness (0.0–1.0)
     duck_gain: 0.06        # ambient loudness while the bot is speaking
     speech_gain: 1.0       # TTS / acknowledgement loudness
+    music_gain: 0.9        # /music playback loudness (0.0–1.0); /music volume overrides per guild
+    music_duck_gain: 0.15  # music loudness while the bot is speaking over it
     ack_enabled: true      # speak a short phrase before the first tool call of a turn
     ack_phrases:           # picked at random; set to [] to disable the spoken ack
       - "Let me look into that."
@@ -876,6 +878,27 @@ Notes:
 - All settings live in `config.yaml` (not `.env`) — they're behavioral, not secrets.
 - When `voice_fx.enabled` is `false`, voice playback uses the original one-shot path and nothing changes.
 
+### Music Playback
+
+`/music` plays YouTube audio into a voice channel through the same mixer, so the bot can DJ and talk in the same channel — spoken replies duck the music (`music_duck_gain`) and it swells back afterwards.
+
+```
+/music <youtube url>    Play now, or queue behind the current track (auto-joins your VC)
+/music skip             Skip the current track
+/music pause|resume     Pause / resume playback
+/music stop             Stop playback and clear the queue (bot stays in the VC)
+/music queue            Show the current track and what's queued
+/music now              Show the current track
+/music volume <0-100>   Set playback volume for this server
+/music leave            Stop playback and disconnect from the VC
+```
+
+Notes:
+
+- **YouTube links only** — watch, Shorts, Live, `youtu.be`, and `music.youtube.com` links (a watch link's `list=` is ignored; a playlist-only link queues its first 25 videos). The queue holds 50 tracks per server. `/music` works mid-turn (try skipping while the agent is busy).
+- Setup: the bot needs **Connect + Speak** (see [Voice Mode](../features/voice-mode.md#1-discord-bot-permissions)) and `ffmpeg`; `yt-dlp` ships in the `discord` extra and lazy-installs on first use (`hermes pm install --extra discord`).
+- `/music` installs the voice mixer on the live connection if `voice_fx` never did, so music works without enabling the ambient bed/acks. Playback counts as activity for the inactivity timer.
+- Control is via the `/music` command only — there is no agent music tool, so spoken requests in the channel ("Hermes, skip this") are transcribed for the agent but don't drive playback. Use headphones: with room speakers, the bot's mic feed can pick up the music itself.
 
 ## Forum Channels
 

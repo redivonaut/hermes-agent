@@ -821,6 +821,10 @@ class GatewaySlashCommandsMixin(
         channels = t("gateway.voice.help_channels") if supports_voice_channels else ""
         return t("gateway.voice.help", toggle=toggle_line, channels=channels)
 
+    async def _handle_music_command(self, event: MessageEvent) -> str:
+        """Handle /music [<youtube url>|skip|pause|resume|stop|queue|now|volume N|leave]."""
+        return await self._handle_music_control(event, event.get_command_args())
+
     async def _handle_rollback_command(self, event: MessageEvent) -> str:
         """Handle /rollback command — list or restore filesystem checkpoints."""
         from agent.checkpoints.manager import format_checkpoint_list

@@ -6,8 +6,9 @@ children (looping ambient bed + one-shot speech that ducks the bed) clamped to i
 discord.py's sender thread while children change on the asyncio loop, hence the Lock. Outgoing only."""
 
 import logging
+import queue
 import threading
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, BinaryIO, List, Optional
 
 import discord
 
@@ -75,6 +76,92 @@ class MixerChild:
         return samples
 
 
+def _read_exact(stream: BinaryIO, size: int) -> bytes:
+    """Read up to ``size`` bytes, looping over short reads; short only at EOF."""
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+class StreamingMixerChild:
+    """Mixer child fed live from a pipe (e.g. ffmpeg decoding a network stream).
+
+    A daemon feeder thread moves fixed-size frames into a bounded queue so the
+    mixer's sender thread never blocks on the pipe: queue-empty mid-stream reads
+    as silence, a full queue back-pressures the producer, and ``paused`` stops
+    consumption (the producer then blocks on its own pipe). Exhaustion is only
+    ``read_frame() is None`` once the producer hit EOF *and* the queue drained,
+    so a lagging network never looks like end-of-track.
+    """
+
+    __slots__ = ("_closed", "_eof", "_fade_done", "_queue", "_thread", "fade_frames", "gain", "paused")
+
+    def __init__(self, stream: BinaryIO, *, gain: float = 1.0, fade_in_ms: int = 0,
+                 queue_frames: int = 250):
+        self._queue: queue.Queue[bytes] = queue.Queue(maxsize=max(1, queue_frames))
+        self._eof = threading.Event()
+        self._closed = False
+        self.paused = False
+        self.gain = float(gain)
+        self._fade_done = 0
+        self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
+        self._thread = threading.Thread(  # health: allow HX012 -- feeder only moves PCM frames off the pipe; reads no profile state
+            target=self._feed, args=(stream,), daemon=True, name="hermes-music-feeder")
+        self._thread.start()
+
+    def _feed(self, stream: BinaryIO) -> None:
+        try:
+            while not self._closed:
+                frame = _read_exact(stream, FRAME_SIZE)
+                if not frame:
+                    break
+                if len(frame) < FRAME_SIZE:
+                    frame = frame + b"\x00" * (FRAME_SIZE - len(frame))
+                while not self._closed:
+                    try:
+                        self._queue.put(frame, timeout=0.25)
+                        break
+                    except queue.Full:
+                        continue
+        except (OSError, ValueError):
+            pass  # stream closed underneath us (producer terminated on skip/stop)
+        finally:
+            self._eof.set()
+
+    @property
+    def exhausted(self) -> bool:
+        return self._eof.is_set() and self._queue.empty()
+
+    def close(self) -> None:
+        self._closed = True
+
+    def read_frame(self) -> Optional[np.ndarray]:
+        """Next 20 ms frame as float32, silence while paused/starved, None when done."""
+        np = _require_numpy()
+        if self.paused:
+            return np.zeros(SAMPLES_PER_FRAME * CHANNELS, dtype=np.float32)
+        try:
+            chunk = self._queue.get_nowait()
+        except queue.Empty:
+            if self._eof.is_set():
+                return None
+            return np.zeros(SAMPLES_PER_FRAME * CHANNELS, dtype=np.float32)
+        samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+        gain = self.gain
+        if self.fade_frames and self._fade_done < self.fade_frames:
+            self._fade_done += 1
+            gain *= self._fade_done / self.fade_frames
+        if gain != 1.0:
+            samples = samples * gain
+        return samples
+
+
 class VoiceMixer(discord.AudioSource):
     """Continuous ``discord.AudioSource`` mixing N children: :meth:`set_ambient` installs the
     looping idle bed, :meth:`play_speech` layers a one-shot clip over it (ducking the bed).
@@ -84,10 +171,12 @@ class VoiceMixer(discord.AudioSource):
         return False
 
     def __init__(self, *, ambient_gain: float = 0.18, duck_gain: float = 0.06, speech_gain: float = 1.0,
-                 duck_release_ms: int = 400):
+                 duck_release_ms: int = 400, music_gain: float = 0.9, music_duck_gain: float = 0.15):
         self._lock = threading.Lock()
         self._ambient: Optional[MixerChild] = None
         self._speech: list[MixerChild] = []
+        self._music: Optional[StreamingMixerChild] = None
+        self._music_gain, self._music_duck_gain = float(music_gain), float(music_duck_gain)
         self._ambient_gain, self._duck_gain, self._speech_gain = float(ambient_gain), float(duck_gain), float(speech_gain)
         # When speech ends, ramp the ambient back up over this many frames instead of jumping.
         self._duck_release_frames = max(1, duck_release_ms // FRAME_LENGTH_MS)
@@ -118,6 +207,36 @@ class VoiceMixer(discord.AudioSource):
             if self._ambient is not None:
                 self._ambient.gain = self._duck_gain
 
+    def set_music(self, stream: BinaryIO, *, gain: Optional[float] = None) -> None:
+        """Install (or replace) the live music stream; previous child is dropped."""
+        with self._lock:
+            if gain is not None:
+                self._music_gain = float(gain)
+            if self._music is not None:
+                self._music.close()
+            self._music = StreamingMixerChild(stream, gain=self._music_gain)
+
+    def clear_music(self) -> None:
+        """Drop the music child (buffered frames included) without touching speech."""
+        with self._lock:
+            if self._music is not None:
+                self._music.close()
+                self._music = None
+
+    def set_music_gain(self, gain: float) -> None:
+        with self._lock:
+            self._music_gain = max(0.0, min(2.0, float(gain)))
+
+    def set_music_paused(self, paused: bool) -> None:
+        with self._lock:
+            if self._music is not None:
+                self._music.paused = bool(paused)
+
+    @property
+    def music_active(self) -> bool:
+        with self._lock:
+            return self._music is not None and not self._music.exhausted
+
     @property
     def speech_active(self) -> bool:
         with self._lock:
@@ -132,6 +251,20 @@ class VoiceMixer(discord.AudioSource):
     def _begin_duck_release_locked(self) -> None:
         self._speech_active = False
         self._duck_release_left = self._duck_release_frames
+
+    def _mix_music_locked(self, acc):
+        """Sum one music frame into ``acc`` (caller holds the lock); gain glides
+        toward the duck level while speech plays. Drops the child at EOF."""
+        if self._music is None:
+            return acc
+        target = self._music_duck_gain if self._speech_active else self._music_gain
+        self._music.gain += (target - self._music.gain) * 0.25
+        frame = self._music.read_frame()
+        if frame is None:
+            self._music.close()
+            self._music = None
+            return acc
+        return frame if acc is None else acc + frame
 
     def read(self) -> bytes:
         """One 20 ms mixed PCM frame (always FRAME_SIZE bytes) — never b"", which would stop
@@ -164,6 +297,7 @@ class VoiceMixer(discord.AudioSource):
                 amb = self._ambient.read_frame()
                 if amb is not None:
                     acc = amb if acc is None else acc + amb
+            acc = self._mix_music_locked(acc)
             if acc is None:
                 return SILENCE_FRAME
             np.clip(acc, -32768, 32767, out=acc)
@@ -174,6 +308,9 @@ class VoiceMixer(discord.AudioSource):
             self._closed = True
             self._ambient = None
             self._speech.clear()
+            if self._music is not None:
+                self._music.close()
+                self._music = None
 
 
 def decode_to_pcm(path: str, *, timeout: float = 30.0) -> Optional[bytes]:

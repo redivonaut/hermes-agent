@@ -51,6 +51,16 @@ def _voice_mixer_module():
         return voice_mixer
 
 
+def _music_player_module():
+    """Sibling ``music_player`` module: flat import (plugin dir on sys.path) else package-relative."""
+    try:
+        import music_player
+        return music_player
+    except ImportError:
+        from . import music_player
+        return music_player
+
+
 def _image_ext_from_content_type(content_type: str) -> str:
     """Attachment extension for a downloaded image (png unless jpeg/gif/webp is evident)."""
     if "jpeg" in content_type or "jpg" in content_type:
@@ -149,6 +159,19 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
         ("platform.discord.command.voice.choice_tts", "tts"), ("platform.discord.command.voice.choice_mode_off", "off"),
         ("platform.discord.command.voice.choice_status", "status"))),),
      "/voice {mode}", None),
+    ("music", "platform.discord.command.music.description",
+     (("action", str, "", "platform.discord.command.music.arg_action",
+       (("platform.discord.command.music.choice_play", "play"),
+        ("platform.discord.command.music.choice_skip", "skip"),
+        ("platform.discord.command.music.choice_pause", "pause"),
+        ("platform.discord.command.music.choice_resume", "resume"),
+        ("platform.discord.command.music.choice_stop", "stop"),
+        ("platform.discord.command.music.choice_queue", "queue"),
+        ("platform.discord.command.music.choice_now", "now"),
+        ("platform.discord.command.music.choice_volume", "volume"),
+        ("platform.discord.command.music.choice_leave", "leave"))),
+      ("url", str, "", "platform.discord.command.music.arg_url", None)),
+     "/music {action} {url}", None),
     ("update", "slash.update.description", (), "/update", "platform.discord.command.update.followup"),
     ("restart", "platform.discord.command.restart.description", (), "/restart", "platform.discord.command.restart.followup"),
     ("approve", "slash.approve.description",
@@ -1246,6 +1269,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._voice_mode_getter: Optional[Callable] = None  # set by run.py
         # Continuous voice mixer per guild (ambient bed + ducked speech) so acks/TTS/thinking overlap.
         self._voice_mixers: dict[int, Any] = {}  # guild_id -> VoiceMixer
+        self._music_players: dict[int, Any] = {}  # guild_id -> MusicPlayer (YouTube playback)
         self._ambient_pcm_cache: Optional[bytes] = None  # decoded ambient bed
         self._voice_fx_cfg: dict[str, Any] = self._load_voice_fx_config()
         # Threads the bot participated in (no @mention needed there); persisted across restarts.
@@ -3363,6 +3387,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                                      # voice socket's warm-up doesn't clip the first word
             "ack_enabled": True,     # speak a short phrase before tool calls
             "ack_phrases": None,     # None = the localized defaults (``_default_voice_ack_phrases``)
+            "music_gain": 0.9,       # YouTube playback loudness (0.0-1.0); /music volume overrides per guild
+            "music_duck_gain": 0.15, # music loudness while Hermes speech/TTS plays over it
         }
         try:
             from hermes_cli.config import read_raw_config
@@ -3464,17 +3490,19 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._ambient_pcm_cache = pcm
         return pcm
 
-    async def _install_voice_mixer(self, guild_id: int, vc) -> None:
+    async def _install_voice_mixer(self, guild_id: int, vc, *, ambient: bool = True) -> None:
         """Install a VoiceMixer on the VC; one ``vc.play(mixer)`` runs for the whole connection."""
         VoiceMixer = _voice_mixer_module().VoiceMixer
         mixer = VoiceMixer(
             ambient_gain=float(self._voice_fx_cfg.get("ambient_gain", 0.18)),
             duck_gain=float(self._voice_fx_cfg.get("duck_gain", 0.06)),
             speech_gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
+            music_gain=float(self._voice_fx_cfg.get("music_gain", 0.9)),
+            music_duck_gain=float(self._voice_fx_cfg.get("music_duck_gain", 0.15)),
         )
-        ambient = await asyncio.to_thread(self._get_ambient_pcm)
-        if ambient:
-            mixer.set_ambient(ambient)
+        ambient_pcm = await asyncio.to_thread(self._get_ambient_pcm) if ambient else None
+        if ambient_pcm:
+            mixer.set_ambient(ambient_pcm)
 
         def _after(error):
             if error:
@@ -3483,7 +3511,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             vc.stop()
         vc.play(mixer, after=_after)
         self._voice_mixers[guild_id] = mixer
-        logger.info("Voice mixer installed (guild=%d, ambient=%s)", guild_id, bool(ambient))
+        logger.info("Voice mixer installed (guild=%d, ambient=%s)", guild_id, bool(ambient_pcm))
 
     def _lead_silence_bytes(self) -> bytes:
         """Silence prepended to speech clips: Discord's voice socket warm-up otherwise clips
@@ -3586,6 +3614,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     async def leave_voice_channel(self, guild_id: int) -> None:
         """Disconnect from the voice channel in a guild."""
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
+            music_player = (getattr(self, "_music_players", {}) or {}).pop(guild_id, None)
+            if music_player is not None:
+                try:
+                    await music_player.close()
+                except Exception:  # health: allow BLE001 -- voice disconnect must proceed even if music cleanup fails
+                    logger.debug("music player close failed (guild=%d)", guild_id)
             receiver = self._voice_receivers.pop(guild_id, None)
             pending_inputs = []
             if receiver:
@@ -3688,6 +3722,80 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     receiver.resume()
         finally:
             self._reset_voice_timeout(guild_id)
+
+    # --- YouTube music playback (per-guild MusicPlayer over the voice mixer) ---
+
+    def _music_player_for(self, guild_id: int):
+        players = getattr(self, "_music_players", None)
+        if players is None:
+            players = self._music_players = {}
+        player = players.get(guild_id)
+        if player is None:
+            cfg = getattr(self, "_voice_fx_cfg", {}) or {}
+            player = _music_player_module().MusicPlayer(
+                self, guild_id, volume=float(cfg.get("music_gain", 0.9)))
+            players[guild_id] = player
+        return player
+
+    def _music_error(self, exc: Exception) -> dict[str, Any]:
+        code = getattr(exc, "code", None) or "extract_failed"
+        logger.debug("music playback error code=%s type=%s", code, type(exc).__name__)
+        return {"ok": False, "error_code": code}
+
+    async def play_music_youtube(self, guild_id: int, url: str, *,
+                                 requested_by: Optional[str] = None) -> dict[str, Any]:
+        """Enqueue a YouTube link on the guild's music player (installing the
+        voice mixer on the live connection first when voice_fx never did)."""
+        try:
+            if guild_id not in getattr(self, "_voice_mixers", {}):
+                vc = getattr(self, "_voice_clients", {}).get(guild_id)
+                if vc is None or not vc.is_connected():
+                    return {"ok": False, "error_code": "not_connected"}
+                fx = getattr(self, "_voice_fx_cfg", {}) or {}
+                with_ambient = bool(fx.get("enabled") and fx.get("ambient_enabled", True))
+                await self._install_voice_mixer(guild_id, vc, ambient=with_ambient)
+            return await self._music_player_for(guild_id).enqueue(url, requested_by=requested_by)
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+        except Exception as e:  # health: allow BLE001 -- playback boundary converts any failure to an error code for the gateway
+            return self._music_error(e)
+
+    async def music_skip(self, guild_id: int) -> dict[str, Any]:
+        try:
+            return await self._music_player_for(guild_id).skip()
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_pause(self, guild_id: int) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).pause()
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_resume(self, guild_id: int) -> dict[str, Any]:
+        try:
+            return self._music_player_for(guild_id).resume()
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    async def music_stop(self, guild_id: int) -> dict[str, Any]:
+        try:
+            return await self._music_player_for(guild_id).stop()
+        except _music_player_module().MusicPlaybackError as e:
+            return self._music_error(e)
+
+    def music_status(self, guild_id: int) -> dict[str, Any]:
+        players = getattr(self, "_music_players", {}) or {}
+        player = players.get(guild_id)
+        if player is None:
+            cfg = getattr(self, "_voice_fx_cfg", {}) or {}
+            return {"current": None, "paused": False,
+                    "volume": float(cfg.get("music_gain", 0.9)), "queue": [],
+                    "last_error_code": None}
+        return player.snapshot()
+
+    def music_set_volume(self, guild_id: int, volume: float) -> dict[str, Any]:
+        return self._music_player_for(guild_id).set_volume(volume)
 
     async def get_user_voice_channel(self, guild_id: int, user_id: str):
         """Return the voice channel the user is currently in, or None."""

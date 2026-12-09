@@ -298,6 +298,206 @@ class GatewayVoiceMixin:
             adapter._voice_input_callback = None
         return t("gateway.voice.channel_left")
 
+    # --- /music (YouTube playback in the bound Discord voice channel) ---
+
+    _MUSIC_VERBS = {"play", "skip", "pause", "resume", "stop", "queue", "now", "status", "volume", "leave"}
+
+    @staticmethod
+    async def _music_call(fn, *args, **kwargs):
+        result = fn(*args, **kwargs)
+        if asyncio.iscoroutine(result):
+            return await result
+        return result
+
+    @staticmethod
+    def _music_error_reply(code: Optional[str]) -> str:
+        return t(f"gateway.music.error_{code}") if code in {
+            "not_youtube", "bad_url", "extract_failed", "yt_dlp_missing", "queue_full",
+            "nothing_playing", "no_mixer", "ffmpeg_missing", "not_connected",
+        } else t("gateway.music.error_generic")
+
+    @staticmethod
+    def _format_track_duration(duration) -> str:
+        if not isinstance(duration, (int, float)) or duration < 0:
+            return ""
+        total = int(duration)
+        hours, rem = divmod(total, 3600)
+        minutes, seconds = divmod(rem, 60)
+        return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+    def _format_music_status(self, snapshot: dict, *, queue_only: bool = False) -> str:
+        current = snapshot.get("current") if isinstance(snapshot, dict) else None
+        queue = snapshot.get("queue") or []
+        if not current and not queue:
+            return t("gateway.music.idle")
+        lines: list[str] = []
+        if current:
+            dur = self._format_track_duration(current.get("duration"))
+            line = t("gateway.music.now_playing", title=current.get("title") or "?")
+            if dur:
+                line += f" ({dur})"
+            if snapshot.get("paused"):
+                line += t("gateway.music.paused_suffix")
+            lines.append(line)
+        if queue_only or current:
+            lines.extend(self._format_music_queue_lines(queue, queue_only=queue_only))
+        return "\n".join(lines)
+
+    def _format_music_queue_lines(self, queue: list, *, queue_only: bool = False) -> list[str]:
+        if not queue:
+            return [t("gateway.music.queue_empty")] if queue_only else []
+        lines = []
+        for i, track in enumerate(queue[:10], 1):
+            dur = self._format_track_duration(track.get("duration"))
+            line = t("gateway.music.queue_line", position=i, title=track.get("title") or "?")
+            lines.append(f"{line} ({dur})" if dur else line)
+        if len(queue) > 10:
+            lines.append(t("gateway.music.more_tracks", count=len(queue) - 10))
+        return lines
+
+    async def _ensure_music_voice_connected(self, event: MessageEvent, adapter, guild_id: int) -> Optional[str]:
+        """Join/move the bot to the invoker's voice channel; None when ready to play."""
+        if not hasattr(adapter, "join_voice_channel"):
+            return t("gateway.music.unsupported")
+        user_vc = None
+        if hasattr(adapter, "get_user_voice_channel"):
+            user_vc = await adapter.get_user_voice_channel(guild_id, event.source.user_id)
+        connected = bool(getattr(adapter, "is_in_voice_channel", None)
+                         and adapter.is_in_voice_channel(guild_id))
+        if user_vc is None:
+            return None if connected else t("gateway.voice.channel_not_in_voice")
+        # Wire callbacks BEFORE join so voice input arriving right after connection is not lost.
+        self._bind_voice_input_callback(adapter)
+        voice_profile = self._adapter_profile_for_source(event.source)
+        if hasattr(adapter, "_on_voice_disconnect"):
+            adapter._on_voice_disconnect = functools.partial(
+                self._handle_voice_timeout_cleanup, adapter=adapter)
+        if hasattr(adapter, "_voice_mode_getter"):
+            adapter._voice_mode_getter = lambda chat_id: self._voice_mode.get(
+                self._voice_key(Platform.DISCORD, str(chat_id), profile=voice_profile), "off")
+        try:
+            success = await adapter.join_voice_channel(
+                user_vc, text_channel_id=int(event.source.chat_id),
+                source=event.source.to_dict())
+        except Exception as e:  # health: allow BLE001 -- join failures become a user reply, mirroring _handle_voice_channel_join
+            logger.warning("Music voice join failed: %s", e)
+            if not any(tok in str(e).lower() for tok in ("pynacl", "nacl", "davey")):
+                return t("gateway.voice.channel_join_failed", error=e)
+            return t("gateway.voice.channel_deps_missing", hint=install_hint("discord"))
+        if not success:
+            return t("gateway.voice.channel_join_permissions")
+        return None
+
+    @staticmethod
+    def _parse_music_action(text: str, first: str, rest: str):
+        if first in GatewayVoiceMixin._MUSIC_VERBS:
+            return first, rest
+        if "://" in first or first.startswith(("www.", "youtube.", "youtu.be")):
+            return "play", text
+        return None
+
+    async def _handle_music_control(self, event: MessageEvent, raw_args: str) -> str:
+        """Handle /music [<youtube url>|skip|pause|resume|stop|queue|now|volume N|leave]."""
+        adapter = self._delivery_adapter_for(event.source)
+        if not hasattr(adapter, "play_music_youtube"):
+            return t("gateway.music.unsupported")
+        guild_id = self._get_guild_id(event)
+        if not guild_id:
+            return t("gateway.voice.channel_guild_only")
+        text = (raw_args or "").strip()
+        if not text:
+            snapshot = adapter.music_status(guild_id)
+            if snapshot.get("current") or snapshot.get("queue"):
+                return self._format_music_status(snapshot)
+            return t("gateway.music.usage")
+        tokens = text.split(None, 1)
+        first = tokens[0].strip("<>").lower()
+        rest = tokens[1].strip() if len(tokens) > 1 else ""
+        parsed = self._parse_music_action(text, first, rest)
+        if parsed is None:
+            return t("gateway.music.usage")
+        action, arg = parsed
+        handlers = {
+            "play": self._music_play,
+            "skip": self._music_skip,
+            "pause": functools.partial(self._music_pause_resume, pause=True),
+            "resume": functools.partial(self._music_pause_resume, pause=False),
+            "stop": self._music_stop,
+            "leave": self._music_leave,
+            "queue": functools.partial(self._music_status_action, queue_only=True),
+            "now": self._music_status_action,
+            "status": self._music_status_action,
+            "volume": self._music_volume_action,
+        }
+        return await handlers[action](event, adapter, guild_id, arg)
+
+    async def _music_play(self, event, adapter, guild_id, arg) -> str:
+        if not arg:
+            return t("gateway.music.usage")
+        if error := await self._ensure_music_voice_connected(event, adapter, guild_id):
+            return error
+        result = await self._music_call(
+            adapter.play_music_youtube, guild_id, arg.split()[0],
+            requested_by=str(event.source.user_id))
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        if result.get("status") == "playing":
+            reply = t("gateway.music.playing", title=result.get("title") or "?")
+        else:
+            reply = t("gateway.music.queued", position=result.get("position", "?"),
+                      title=result.get("title") or "?")
+        added = int(result.get("added") or 1)
+        if added > 1:
+            reply += t("gateway.music.playlist_more", count=added - 1)
+        return reply
+
+    async def _music_skip(self, event, adapter, guild_id, arg) -> str:
+        result = await self._music_call(adapter.music_skip, guild_id)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.skipped", title=result.get("title") or "?")
+
+    async def _music_pause_resume(self, event, adapter, guild_id, arg, *, pause: bool) -> str:
+        fn = adapter.music_pause if pause else adapter.music_resume
+        result = await self._music_call(fn, guild_id)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        if result.get("already"):
+            key = "gateway.music.already_paused" if pause else "gateway.music.already_playing"
+        else:
+            key = "gateway.music.paused" if pause else "gateway.music.resumed"
+        return t(key, title=result.get("title") or "?")
+
+    async def _music_stop(self, event, adapter, guild_id, arg) -> str:
+        result = await self._music_call(adapter.music_stop, guild_id)
+        if not result.get("ok"):
+            return self._music_error_reply(result.get("error_code"))
+        return t("gateway.music.stopped", count=result.get("cleared", 0))
+
+    async def _music_leave(self, event, adapter, guild_id, arg) -> str:
+        await self._music_call(adapter.music_stop, guild_id)
+        return await self._handle_voice_channel_leave(event)
+
+    async def _music_status_action(self, event, adapter, guild_id, arg, *, queue_only: bool = False) -> str:
+        snapshot = adapter.music_status(guild_id)
+        return self._format_music_status(snapshot, queue_only=queue_only)
+
+    async def _music_volume_action(self, event, adapter, guild_id, arg) -> str:
+        pct = self._parse_music_volume(arg)
+        if pct is None:
+            return t("gateway.music.usage")
+        result = await self._music_call(adapter.music_set_volume, guild_id, pct / 100.0)
+        return t("gateway.music.volume_set", percent=round(result.get("volume", pct / 100.0) * 100))
+
+    @staticmethod
+    def _parse_music_volume(arg: str) -> Optional[int]:
+        token = (arg or "").strip().split()[0].rstrip("%") if (arg or "").strip() else ""
+        try:
+            value = int(float(token))
+        except ValueError:
+            return None
+        return value if 0 <= value <= 100 else None
+
     def _voice_ack_guild_for(self, source: SessionSource) -> Optional[int]:
         """Guild whose voice call is bound to *source*'s text channel on the bot that ANSWERS it.
         Under multiplexing a secondary profile's call lives on its own adapter, never the default's
