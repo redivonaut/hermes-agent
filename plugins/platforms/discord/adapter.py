@@ -94,6 +94,17 @@ def _presence_text(value, limit: int = 128) -> Optional[str]:
     return encoded[:limit].decode("utf-8", "ignore").strip() or None
 
 
+def _presence_image_ref(url: str) -> str:
+    """Media-proxy reference for an external presence asset image.
+
+    Discord clients resolve presence ``large_image``/``small_image`` values
+    as application asset IDs or ``mp:`` media-proxy refs; a bare https URL
+    is treated as an (unknown) asset ID and silently dropped, which is why
+    artwork never rendered. Sending ``mp:external/<percent-encoded URL>``
+    is the documented external-image form."""
+    return "mp:external/" + quote(url, safe="")
+
+
 def _image_ext_from_content_type(content_type: str) -> str:
     """Attachment extension for a downloaded image (png unless jpeg/gif/webp is evident)."""
     if "jpeg" in content_type or "jpg" in content_type:
@@ -4226,16 +4237,19 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         The channel status is per-guild; presence is bot-global, so when this
         guild is idle the presence falls back to another guild's current
         track (status stays None there). Presence fields: name=title,
-        details=uploader (or title), state=requester, start/end timestamps
-        from position+duration (omitted while paused so Discord doesn't
-        count down a paused track), artwork/bot-avatar assets. The dedupe
+        details=uploader (omitted when it duplicates the title), start/end
+        timestamps from position+duration (omitted while paused so Discord
+        doesn't count down a paused track), and artwork/bot-avatar assets
+        sent as media-proxy (``mp:external``) refs — Discord clients don't
+        resolve bare image URLs in presence assets. There is deliberately
+        no requester name: presence is a public profile surface. The dedupe
         key buckets position by 30s so lyric/tick refreshes don't resend
         presence on every event."""
         snapshot = self.music_status(guild_id)
         current = snapshot.get("current")
         status_text: Optional[str] = None
         if current:
-            prefix = "⏸ " if snapshot.get("paused") else "🎵 "
+            prefix = "⏸ " if snapshot.get("paused") else "🎧 "
             status_text = (prefix + self._music_display_title(current))[:500]
         active = snapshot
         if not current:
@@ -4254,12 +4268,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return None, None, None
         name = _presence_text(self._music_display_title(current)) or "?"
         paused = bool(active.get("paused"))
-        details = _presence_text(current.get("uploader")) or name
-        state_text = None
-        requested_by = current.get("requested_by_name")
-        if isinstance(requested_by, str) and requested_by.strip():
-            safe = requested_by.replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
-            state_text = _presence_text(f"Requested by {safe}")
+        details = _presence_text(current.get("uploader"))
+        if details == name:
+            details = None
         timestamps = {}
         duration = current.get("duration")
         position = active.get("position_seconds")
@@ -4270,24 +4281,24 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         assets: dict[str, str] = {}
         thumbnail = current.get("thumbnail")
         if isinstance(thumbnail, str) and thumbnail.startswith(("http://", "https://")):
-            assets["large_image"] = thumbnail
+            assets["large_image"] = _presence_image_ref(thumbnail)
             assets["large_text"] = name
         bot_user = getattr(getattr(self, "_client", None), "user", None)
         avatar_url = getattr(getattr(bot_user, "display_avatar", None), "url", None)
         if isinstance(avatar_url, str) and avatar_url.startswith(("http://", "https://")):
-            assets["small_image"] = avatar_url
+            assets["small_image"] = _presence_image_ref(avatar_url)
             bot_label = _presence_text(getattr(bot_user, "display_name", None))
             if bot_label:
                 assets["small_text"] = bot_label
-        kwargs: dict[str, Any] = {"name": name, "details": details}
-        if state_text:
-            kwargs["state"] = state_text
+        kwargs: dict[str, Any] = {"name": name}
+        if details:
+            kwargs["details"] = details
         if timestamps:
             kwargs["timestamps"] = timestamps
         if assets:
             kwargs["assets"] = assets
         position_bucket = int(float(position) // 30) if timestamps else None
-        key = (name, details, state_text, assets.get("large_image"), paused,
+        key = (name, details, assets.get("large_image"), paused,
                duration if timestamps else None, position_bucket)
         return status_text, kwargs, key
 

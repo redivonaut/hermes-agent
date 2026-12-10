@@ -1397,7 +1397,7 @@ platform:
       ack_5: "On it."
       left_inactivity: "Left voice channel (inactivity timeout)."
     music_panel:
-      title: "🎵 Music"
+      title: "🎧 Music Panel"
       idle: "Nothing playing — press **Play link** and paste a music link, or **Search** by name."
       volume_line: "🔊 Volume: {percent}%"
       unauthorized: "You're not on this bot's allowlist, so I can't run music controls."

@@ -1621,17 +1621,20 @@ class TestMusicNowPlayingDisplay:
     async def test_presence_and_channel_status_follow_track(self):
         adapter, channel, state = self._make_display_adapter()
         await adapter._update_music_now_playing_display(111)
-        channel.edit.assert_awaited_once_with(status="🎵 Song A")
+        channel.edit.assert_awaited_once_with(status="🎧 Song A")
         activity = adapter._client.change_presence.await_args.kwargs["activity"]
         assert activity is not None
         assert adapter._music_presence_name == "Song A"
-        # Expanded presence: uploader details, requester state, thumbnail
-        # artwork, and start/end timestamps spanning the track duration.
+        # Expanded presence: uploader details, no requester state (presence
+        # is a public profile surface), media-proxy artwork refs, and
+        # start/end timestamps spanning the track duration.
         assert activity.name == "Song A"
         assert activity.details == "The Artist"
-        assert activity.state == "Requested by Alice"
-        assert activity.assets["large_image"].startswith("https://i.ytimg.com/")
-        assert activity.assets["small_image"] == "https://cdn.example/avatar.png"
+        assert not activity.state
+        assert activity.assets["large_image"] == (
+            "mp:external/https%3A%2F%2Fi.ytimg.com%2Fvi%2Fa%2Fhqdefault.jpg")
+        assert activity.assets["small_image"] == (
+            "mp:external/https%3A%2F%2Fcdn.example%2Favatar.png")
         assert activity.timestamps["end"] - activity.timestamps["start"] == 187_000
 
         # Unchanged state is deduped — no second channel edit or presence.
